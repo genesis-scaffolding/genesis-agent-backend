@@ -266,6 +266,11 @@ class AuthSpec(BaseModel):
     validates the spec (ADR-036). The docker config builder then
     coerces these to the right shape (``bool`` for ``enabled``,
     ``str | None`` for ``fallback``).
+
+    The block describes an *operator secret* (ADR-052), not necessarily
+    an HTTP credential: ``label`` and ``usage`` are the wording the
+    status page shows for it. Both default to empty, which means
+    "keep the framework's current wording".
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -276,6 +281,8 @@ class AuthSpec(BaseModel):
     token_file_mode: str = "0o600"
     token_generator: str = "random_hex_32"
     fallback_option: Any | None = None
+    label: str = ""
+    usage: str = ""
 
 
 class UiSpec(BaseModel):
@@ -453,6 +460,12 @@ class ComposeServiceSpec(BaseModel):
     # (declared image tag markers stay for render-time substitution).
     compose_template: str
     compose_version: str = "3.8"
+
+    # Host path of the framework-managed env file the user's ``extra_env``
+    # map is written to (ADR-053). The template must reference the file
+    # with compose's ``env_file:`` — the loader checks that it does, and
+    # that a spec with an ``extra_env`` option declares one at all.
+    env_file: str | None = None
 
     # Every image the stack uses. Each entry gets its own DockerImageInstall
     # (real registry versioning, GUI version pick). Rule: if it's in the
