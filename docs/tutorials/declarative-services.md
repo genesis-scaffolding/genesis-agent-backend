@@ -1103,7 +1103,8 @@ How the user interacts with this:
    button. A modal dialog opens with one widget per option,
    grouped by `ui_group` (Network / Storage / Security / Advanced).
 2. They edit `pictures_dir` to `/srv/photos` and click **Apply**.
-3. The dialog writes `{"pictures_dir": "/srv/photos"}` to
+3. The dialog writes the form's values — every rendered option,
+   `pictures_dir` among them — to
    `<config_dir>/services/photoprism.overrides.json` and rebuilds the
    in-memory service. The dialog closes; the running container still
    uses the old bind mount until restart.

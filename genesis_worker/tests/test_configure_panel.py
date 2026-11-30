@@ -701,3 +701,74 @@ def test_apply_leaves_the_rest_of_the_override_file_untouched(
     assert saved["GENESIS_SERVICES__OTHER_SERVICE__LISTEN_PORT"] == "9999"
     assert saved["GENESIS_PATHS__VAULT_PATH"] == "/srv/vault"
     assert saved["SOME_OTHER_KEY"] == "value"
+
+
+# --- the auto-port ownership checkbox (ADR-043 + ADR-057) -------------------
+
+
+def test_a_pinned_auto_port_can_be_returned_to_the_framework(tmp_path: Path) -> None:
+    """The ownership checkbox stays reachable — a pinned port can be un-pinned.
+
+    The widget is chosen by the spec (the YAML declares an auto-port), so
+    the checkbox renders for a pinned port too — unticked. Re-ticking it
+    drops the pin: the sidecar key goes and the service falls back to the
+    ``$auto_port`` marker.
+    """
+    worker = _make_worker(tmp_path)
+
+    # Pin the port through the panel.
+    at = _open_dialog(worker, "metube")
+    at.checkbox(key="configure-metube-listen_port-auto").set_value(False)
+    at.run()
+    at.number_input(key="configure-metube-listen_port-port").set_value(2342)
+    at.run()
+    at.button(key="configure-metube-apply-").click()
+    at.run()
+
+    assert worker.read_service_overrides("metube")["listen_port"] == 2342
+    assert worker.service("metube").options.listen_port == 2342  # type: ignore[attr-defined]
+
+    # A fresh session: the checkbox is there, unticked — the form reads
+    # the disk, not the widget state.
+    fresh = _open_dialog(worker, "metube")
+    checkbox = fresh.checkbox(key="configure-metube-listen_port-auto")
+    assert checkbox is not None
+    assert checkbox.value is False
+    assert fresh.number_input(key="configure-metube-listen_port-port").value == 2342
+
+    # Re-tick it: the pin is dropped.
+    checkbox.set_value(True)
+    fresh.run()
+    fresh.button(key="configure-metube-apply-").click()
+    fresh.run()
+
+    assert "listen_port" not in worker.read_service_overrides("metube")
+    assert worker.service("metube").options.listen_port == "$auto_port.listen"  # type: ignore[attr-defined]
+
+
+def test_a_legacy_flat_pinned_port_can_be_returned_to_the_framework(
+    tmp_path: Path,
+) -> None:
+    """A port pinned in the flat file (present at boot) is un-pinnable too.
+
+    The instance holds the pinned number, but the spec declares an
+    auto-port — so the ownership checkbox renders, unticked, and the
+    operator can hand the port back to the framework.
+    """
+    worker = _make_worker(tmp_path, {"GENESIS_SERVICES__METUBE__LISTEN_PORT": "2342"})
+
+    at = _open_dialog(worker, "metube")
+    checkbox = at.checkbox(key="configure-metube-listen_port-auto")
+    assert checkbox is not None
+    assert checkbox.value is False
+    assert at.number_input(key="configure-metube-listen_port-port").value == 2342
+
+    # Re-tick it: the pin is dropped from both layers.
+    checkbox.set_value(True)
+    at.run()
+    at.button(key="configure-metube-apply-").click()
+    at.run()
+
+    assert "GENESIS_SERVICES__METUBE__LISTEN_PORT" not in worker.read_user_overrides()
+    assert "listen_port" not in worker.read_service_overrides("metube")
+    assert worker.service("metube").options.listen_port == "$auto_port.listen"  # type: ignore[attr-defined]

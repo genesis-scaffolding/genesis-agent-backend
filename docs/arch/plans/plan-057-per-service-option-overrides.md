@@ -173,6 +173,10 @@ worker.write_user_overrides(remaining)
   is absent from the sidecar → the YAML default applies. That is what makes
   the auto-port un-pin expressible: the key is gone.
 * **The flat-file write is now a pure delete** of the panel's own keys.
+* **The auto-port control is chosen by the spec** (the YAML declares an
+  auto-port), not by the current value: a pinned port renders the ownership
+  checkbox unticked, so the operator can hand the port back to the framework.
+  Otherwise the pin would be a one-way door (review round 1).
 
 The scalars / maps bucket split in the dialog stays (it keeps the map editors
 apart); only `_persist` changes.
@@ -192,8 +196,9 @@ if name in live:
     current = live[name]
 ```
 
-The instance's value keeps the **resolved** defaults (e.g. `books_dir`'s
-`$media_vault_path` marker resolved to the real path); the live sidecar wins
+The instance's value keeps the option model's **raw** defaults (e.g.
+`books_dir`'s `$media_vault_path` marker — the loader substitutes it later,
+when it resolves the spec); the live sidecar wins
 for every option the disk actually overrides. The panel's Apply then writes
 those live values back → an out-of-band edit survives an Apply.
 
@@ -356,6 +361,8 @@ layer).
 | `test_configure_form_falls_back_when_the_sidecar_is_invalid` | a malformed sidecar → an inline error, no crash, the form still renders |
 | `test_a_string_option_that_looks_like_a_number_survives_the_sidecar` | the type-fidelity win (`"2024"` stays a string) |
 | `test_apply_drops_the_pinned_override_of_an_auto_assigned_port` | the un-pin: the key is absent from the sidecar and the service falls back to the `$auto_port` marker |
+| `test_a_pinned_auto_port_can_be_returned_to_the_framework` | the ownership checkbox stays reachable for a pinned port: present, unticked; re-ticking it drops the pin (review round 1) |
+| `test_a_legacy_flat_pinned_port_can_be_returned_to_the_framework` | same, for a port pinned in the flat file (present at boot) |
 | the round-1 panel tests | Apply / Apply & restart ordering, the scoped write, the auto-port un-pin — updated for the new target file |
 
 `genesis_worker/tests/test_service_options_resync.py`:

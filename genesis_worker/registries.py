@@ -445,9 +445,11 @@ class ServiceRegistry(_Registry):
     def options_drifted(self, name: str) -> bool:
         """Whether the service's on-disk options differ from the ones it was built from.
 
-        The comparison is on the merged option slice, so it isolates the
-        sidecar delta: the flat-file half is the same snapshot on both
-        sides.
+        The comparison is on the merged option slice. Its flat-file half
+        is the re-resolved snapshot (ADR-057), *not* the one the instance
+        was built from — that is deliberate: a hand-edited flat key has
+        to register as drift, or the rebuild that would apply it would
+        never happen.
         """
         recorded = self._option_inputs.get(name)
         if recorded is None:

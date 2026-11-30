@@ -88,7 +88,11 @@ instance-wide settings.
    by a plain restart.
 7. The flat layer's construction-time snapshot is re-resolved on the
    operator-visible action paths (a start, a rebuild), so the legacy flat
-   keys are honoured and the panel's auto-port un-pin takes effect.
+   keys are honoured and the panel's auto-port un-pin takes effect. The
+   auto-port control itself is chosen by the **spec** (the YAML declares an
+   auto-port), not by the current value, so the ownership checkbox stays
+   reachable in both directions — a pinned port renders it unticked, and the
+   operator can hand the port back to the framework.
 8. The persistence formats, the file paths, the merge order and the
    sidecar's precedence are unchanged.
 

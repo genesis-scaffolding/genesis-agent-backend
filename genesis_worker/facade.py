@@ -641,10 +641,10 @@ class GenesisWorker:
     def read_service_overrides(self, name: str) -> dict[str, Any]:
         """Read the per-service override JSON sidecar for ``name``.
 
-        Returns the raw dict (which may contain map-typed entries
-        that don't fit the flat ``user-overrides.env`` shape). The
-        ``configure`` panel merges these into the form's current
-        values alongside the flat-key overrides.
+        The sidecar is the service's own override file: it carries every
+        option of that service — scalars and maps alike (ADR-057). The
+        ``configure`` panel overlays these live values on the instance's
+        ones, so the form shows what the service will run with.
         """
         from .utils.config_overrides import read_service_overrides, service_overrides_path
 

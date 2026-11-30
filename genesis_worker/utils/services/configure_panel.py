@@ -54,24 +54,33 @@ def _section_key(svc_name: str, group: str) -> str:
 def _render_auto_port(
     svc: DeclarativeServiceBase, name: str, spec: OptionSpec, current: Any
 ) -> Any:
-    """Render a port option whose value is an auto-port marker (ADR-043).
+    """Render a port option the framework can allocate (ADR-043).
 
     The effective port is shown read-only, and a checkbox decides who owns
     the port: ticked, the framework keeps allocating it and Apply writes
     nothing for this option (so the YAML default — the marker — survives);
     unticked, the number input's value is written and the port is pinned.
+
+    The checkbox is also the way back: a pinned port renders it unticked,
+    so the operator can hand the port back to the framework.
     """
     label = spec.ui_label or name
     help_text = spec.ui_help or None
     marker = marker_name(current) or ""
-    effective = svc.port_binder().allocated(marker)
-    st.caption(
-        f"{label}: assigned automatically"
-        + (f" — host port {effective}" if effective is not None else " — not allocated yet")
+    effective = (
+        svc.port_binder().allocated(marker)
+        if marker
+        else (current if isinstance(current, int) else None)
     )
+    if marker:
+        detail = f"host port {effective}" if effective is not None else "not allocated yet"
+        st.caption(f"{label}: assigned automatically — {detail}")
+    else:
+        detail = f"host port {effective}" if effective is not None else "no port set"
+        st.caption(f"{label}: pinned — {detail}")
     auto = st.checkbox(
         "Assign automatically",
-        value=True,
+        value=bool(marker),
         key=_widget_key(svc.name, name, "auto"),
         help=help_text,
     )
@@ -108,8 +117,12 @@ def _render_scalar(svc: InferenceService, name: str, spec: OptionSpec, current: 
     if spec.type == "port":
         # A port option may carry a ``$auto_port.<name>`` marker instead of
         # a number — the framework allocates it (ADR-043). It gets its own
-        # widget; a ``number_input`` cannot seed from a marker.
-        if is_marker(current) and isinstance(svc, DeclarativeServiceBase):
+        # widget; a ``number_input`` cannot seed from a marker. The widget
+        # is chosen by the SPEC (the YAML declares an auto-port), so the
+        # ownership checkbox stays reachable once the port is pinned.
+        if isinstance(svc, DeclarativeServiceBase) and (
+            is_marker(current) or is_marker(spec.default)
+        ):
             return _render_auto_port(svc, name, spec, current)
         # ``port`` carries an int constraint; number_input with min/max
         # matches the constraint at the widget level. The pydantic
