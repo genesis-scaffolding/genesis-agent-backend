@@ -15,7 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, PrivateAttr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .contracts import SecretsAccessor
@@ -133,6 +133,23 @@ class PathsSettings(BaseModel):
         return repo_root()
 
 
+def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    """Merge ``overlay`` over ``base``, recursively for nested dicts.
+
+    Pydantic-settings merges the constructor layer over the file layer the
+    same way (a recursive dict merge), so the refresh reproduces the
+    construction-time resolution exactly.
+    """
+    out = dict(base)
+    for key, value in overlay.items():
+        current = out.get(key)
+        if isinstance(current, dict) and isinstance(value, dict):
+            out[key] = _deep_merge(current, value)
+        else:
+            out[key] = value
+    return out
+
+
 class Settings(BaseSettings):
     """Runtime configuration for the Genesis Worker.
 
@@ -164,6 +181,11 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("GENESIS__BASE_DOMAIN", "base_domain"),
     )
 
+    # The slices the constructor was given, kept for ``refresh_service_options``
+    # — the constructor-kwarg layer outranks every file layer (ADR-034), so a
+    # re-resolve must re-apply them.
+    _init_services: dict[str, dict[str, Any]] = PrivateAttr(default_factory=dict)
+
     def __init__(self, **data: Any) -> None:
         # Layer the user-overrides file at the top of the precedence chain
         # (ADR-034). The default ``env_file`` in ``model_config`` is
@@ -189,7 +211,14 @@ class Settings(BaseSettings):
             # silently skips lines without ``=``; we want the user to know.
             read_user_overrides(override_path)
             base_env_file = (*base_env_file, str(override_path))
+        init_services = data.get("services")
         super().__init__(**{**data, "_env_file": base_env_file})
+        if isinstance(init_services, dict):
+            self._init_services = {
+                name: dict(slice_)
+                for name, slice_ in init_services.items()
+                if isinstance(slice_, dict)
+            }
 
     @staticmethod
     def _resolve_user_overrides_path(data: dict[str, Any]) -> Path | None:
@@ -213,10 +242,11 @@ class Settings(BaseSettings):
 
         For ``services``, the per-service JSON sidecar at
         ``<config_dir>/services/<name>.overrides.json`` merges on top
-        of the flat-key options so map-typed options
-        (``extra_env`` / ``extra_mounts``) reach the loader. The
-        sidecar is the source of truth for maps; the flat file is
-        the source of truth for scalars (ADR-036).
+        of the flat-key options. The sidecar is the service's own
+        override file and carries every option of that service (ADR-057);
+        the flat file is instance-wide and stays a read path for the
+        legacy ``GENESIS_SERVICES__*`` keys. The sidecar wins on key
+        collisions (ADR-036).
         """
         base = dict(getattr(self, axis).get(name, {}))
         if axis == "services":
@@ -225,6 +255,29 @@ class Settings(BaseSettings):
             sidecar = read_service_overrides(service_overrides_path(self.paths.config_dir, name))
             return {**base, **sidecar}
         return base
+
+    def refresh_service_options(self) -> None:
+        """Re-resolve the ``services`` axis from the current env layers.
+
+        ``Settings.services`` is a construction-time snapshot: pydantic-settings
+        reads the env chain (the override file included) once, when the object is
+        built. The sidecar half of a service's options is read live, but the
+        flat half is not — so a hand-edited ``GENESIS_SERVICES__*`` key is
+        ignored until the worker restarts (ADR-057).
+
+        This re-resolves the axis the way a fresh construction would (same
+        sources, same precedence, same coercion) and assigns it in place. The
+        constructor-supplied slices are re-applied on top — the constructor
+        outranks every file layer (ADR-034).
+        """
+        try:
+            fresh = Settings(paths=self.paths)
+        except (OSError, TypeError, ValueError) as exc:
+            raise RuntimeError(f"cannot re-resolve the service options: {exc}") from exc
+        resolved = {name: dict(slice_) for name, slice_ in fresh.services.items()}
+        for name, slice_ in self._init_services.items():
+            resolved[name] = _deep_merge(resolved.get(name, {}), slice_)
+        self.services = resolved
 
     def secret(self, name: str) -> str | None:
         """Read a framework-managed secret by name.

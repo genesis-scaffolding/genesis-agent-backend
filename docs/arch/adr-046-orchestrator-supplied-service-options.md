@@ -58,7 +58,7 @@ service's option values.
   rebuilt so the new values are the ones the start renders.
 - A config body without an `options` section changes nothing: the
   service keeps whatever its options currently say. *Partially
-  superseded by [ADR-053](adr-053-service-options-resync-on-start.md): a
+  superseded by [ADR-057](adr-057-per-service-option-overrides.md): a
   body without an `options` section still changes nothing **by itself** —
   the orchestrator's push is not a writer — but the service's options now
   converge with the **sidecar** on every start, so a direct sidecar edit
@@ -85,10 +85,11 @@ Accepted
   container.
 - Positive: the values are persisted (sidecar, 0600), so they survive a
   worker restart — the proxy keeps renewing its certificate.
-- Negative: applying the options replaces the sidecar's map-typed
-  entries with the pushed values for the same keys. The Configure panel
-  and the orchestrator write to the same store; the last writer wins
-  for the keys they share.
+- Negative: applying the options replaces the sidecar's entries for the
+  same keys with the pushed values. The Configure panel and the orchestrator
+  write to the same store; the last writer wins for the keys they share.
+  (Since ADR-057 the sidecar carries every option type; before that, only
+  the map-typed entries.)
 - Negative: the DNS token now lives in two places — the
   orchestrator's secret store and the worker's override sidecar. The
   worker's copy is what the container needs; the orchestrator's is the

@@ -331,9 +331,10 @@ env:
 
 The `$options.<name>` placeholder resolves against the **merged options**:
 defaults from the YAML's `options:` block, plus any overrides the user has
-set via the framework's user-overrides env file. The merge happens once, at
-construction time. By the time the container starts, the env var carries the
-user's value (or the YAML default if they haven't customised).
+set via the service's own override file (or the legacy flat user-overrides
+env file). The merge happens once, at construction time. By the time the
+container starts, the env var carries the user's value (or the YAML default
+if they haven't customised).
 
 **Type-preserving resolution.** This is the subtle part. The resolver returns
 the option's *typed* value:
@@ -549,24 +550,26 @@ Three new types landed in ADR-036:
 `optional: true` means "may be unset by the user". The Python type becomes
 `<declared> | None`, and pydantic accepts `None` for the value.
 
-User overrides flow in via the framework's user-overrides env file, which the
+User overrides flow in via the service's own override file, which the
 registry merges into `ctx.options` before the loader runs. So:
 
-1. User sets `my_service.log_level: "debug"` in user overrides
+1. User sets `my_service.log_level: "debug"` in the service's overrides
 2. Registry builds `ctx.options = {"log_level": "debug", ...}`
 3. Loader does `options_model(**ctx.options)` → typed instance with overrides
 4. `$options.log_level` resolves to `"debug"`
 
-Map options don't fit the flat KEY=VALUE dotenv format. They live in a
-per-service JSON sidecar at
-`<config_dir>/services/<name>.overrides.json`. The Settings page's flat-key
-override path stays as-is for backward compat with bifrost / crawl4ai /
-sillytavern; the sidecar carries map values only.
+That file is the per-service JSON sidecar at
+`<config_dir>/services/<name>.overrides.json` — it carries **every** option
+of the service, scalars and maps alike, keyed by the option name
+(ADR-057). The framework's flat `user-overrides.env` is for instance-wide
+settings (paths, sources); it stays a read path for the legacy
+`GENESIS_SERVICES__*` keys, so hand-written ones still work for services
+the Configure panel has never touched.
 
 The sidecar is **authoritative**: it is the store the configure panel
 writes to, the store the orchestrator's `options` section is written to
 (ADR-046), and the store a start re-reads. Edit it by hand and the next
-start of that service picks the edit up (ADR-053) — the resolved values
+start of that service picks the edit up (ADR-057) — the resolved values
 are baked into `DockerServiceConfig.extra_env` at construction, so the
 start rebuilds the instance when the sidecar changed.
 
@@ -749,8 +752,10 @@ The status page for a docker service renders, in order:
    start / stop, container state, logs) and the dense form
    doesn't dump inline (ADR-036).
 
-   **Apply** persists scalars to `user-overrides.env` and map types
-   to the JSON sidecar, then rebuilds the in-memory service.
+   **Apply** persists every option — scalars and maps alike — to the
+   service's own override file
+   (`<config_dir>/services/<name>.overrides.json`) and rebuilds the
+   in-memory service.
    **Apply & restart** does that and stops + starts the container so
    the new config takes effect immediately.
 
@@ -1098,18 +1103,18 @@ How the user interacts with this:
    button. A modal dialog opens with one widget per option,
    grouped by `ui_group` (Network / Storage / Security / Advanced).
 2. They edit `pictures_dir` to `/srv/photos` and click **Apply**.
-3. The dialog writes `GENESIS_SERVICES__PHOTOPRISM__PICTURES_DIR=/srv/photos`
-   to `user-overrides.env` and rebuilds the in-memory service. The
-   dialog closes; the running container still uses the old bind
-   mount until restart.
+3. The dialog writes `{"pictures_dir": "/srv/photos"}` to
+   `<config_dir>/services/photoprism.overrides.json` and rebuilds the
+   in-memory service. The dialog closes; the running container still
+   uses the old bind mount until restart.
 4. They open the dialog again and click **Apply & restart**, or
    stop/start the service manually on its status page. The
    container starts with the new bind mount.
 
 The two map options (`extra_env`, `extra_mounts`) use a key/value row
-editor instead of scalar fields. Edits land in
+editor instead of scalar fields. Every option lands in the same file,
 `<config_dir>/services/photoprism.overrides.json`. The merge order
-inside `Settings.options_for` is scalars-first, maps-second, so the
+inside `Settings.options_for` is flat-file-first, sidecar-second, so the
 sidecar wins on key collisions (the typed knob is the discovery
 surface; the map is the long tail — a user who types
 `PHOTOPRISM_UPLOAD_NSFW=false` into `extra_env` while the typed knob

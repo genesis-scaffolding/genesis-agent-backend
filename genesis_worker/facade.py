@@ -141,6 +141,22 @@ class GenesisWorker:
             )
         write_user_overrides(self.user_overrides_path(), values)
 
+    def refresh_service_options(self) -> None:
+        """Re-resolve the flat service-option layer (ADR-057).
+
+        ``Settings.services`` is a construction-time snapshot of the flat
+        override layer: pydantic-settings reads the env chain once, when
+        the object is built. The sidecar half of a service's options is
+        read live, but the flat half is not — so a hand-edited
+        ``GENESIS_SERVICES__*`` key is ignored until the worker restarts.
+
+        This re-resolves the axis the way a fresh construction would and
+        assigns it in place. Raises ``RuntimeError`` when the override
+        file cannot be parsed — a broken file fails the action loudly
+        rather than silently keeping the stale slice.
+        """
+        self._settings.refresh_service_options()
+
     def refresh_config(self) -> None:
         """Re-read user-overrides.env and rebuild internal state in place.
 
@@ -457,10 +473,19 @@ class GenesisWorker:
           values to the service's own options before the start (see
           :meth:`_apply_orchestrator_options`).
         - A start re-reads the service's on-disk options and rebuilds the
-          instance when they changed (ADR-053), so a direct sidecar edit
+          instance when they changed (ADR-057), so a direct sidecar edit
           takes effect on the next plain restart.
+        - A start re-resolves the flat option layer first (ADR-057), so a
+          hand-edited ``GENESIS_SERVICES__*`` key is honoured too. The
+          re-resolve runs **before** the stop, so a malformed override
+          file cannot take a running container down.
         """
         svc = self._service_registry.get(name)  # KeyError → 404
+
+        # ADR-057: the flat layer is a construction-time snapshot — re-resolve
+        # it before the action, and before the stop, so a broken file fails
+        # the action without taking the container down.
+        self.refresh_service_options()
 
         if not svc.is_available():
             self.install_service(name)
@@ -476,7 +501,7 @@ class GenesisWorker:
                 )
 
         svc = self._apply_orchestrator_options(name, config)
-        # ADR-053: the on-disk options are authoritative — converge the
+        # ADR-057: the on-disk options are authoritative — converge the
         # in-memory instance with them before the start.
         svc = self._service_registry.refresh_options(name)
         svc._pending_orchestrator_config = config
@@ -499,7 +524,7 @@ class GenesisWorker:
         service keeps whatever its options currently say — the
         orchestrator's push is not a writer. A start still re-reads the
         service's on-disk options and rebuilds the instance when they
-        changed (ADR-053).
+        changed (ADR-057).
         """
         section = (config or {}).get("options")
         if not isinstance(section, dict) or not section:
@@ -526,7 +551,7 @@ class GenesisWorker:
         the orchestrator can issue stop + start separately if it wants
         tighter control. The file lands on disk during the start hook;
         the freshly-started container picks it up on boot. A plain restart
-        (no body) re-reads the service's on-disk options first (ADR-053).
+        (no body) re-reads the service's on-disk options first (ADR-057).
         """
         return self.start_service(name, config=config)
 
@@ -604,9 +629,13 @@ class GenesisWorker:
 
         Refuses if the service is currently running — stop it first.
         The ``configure`` panel's ``Apply`` button calls this after
-        persisting user-overrides; ``Apply & restart`` wraps it with
+        persisting the options; ``Apply & restart`` wraps it with
         stop + start so the new config takes effect immediately.
+
+        The flat option layer is re-resolved first (ADR-057), so the
+        rebuild sees the current override file.
         """
+        self.refresh_service_options()
         return self._service_registry.rebuild(name)
 
     def read_service_overrides(self, name: str) -> dict[str, Any]:

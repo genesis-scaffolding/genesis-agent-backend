@@ -8,12 +8,12 @@ calls into the worker facade so the file format and rebuild flow
 stay in one place.
 
 The panel is the front half of ADR-036: the user changes values
-on the form, the panel writes to the right persistence layer
-(scalar options → ``user-overrides.env``, map options → the
-per-service JSON sidecar), then asks the worker to rebuild the
-in-memory service instance. The running container, if any, is
-untouched until the user clicks ``Apply & restart`` or restarts
-manually on the service's start/stop controls.
+on the form, the panel writes them to the service's own override
+file (``services/<name>.overrides.json`` — every option, scalars and
+maps alike, ADR-057), then asks the worker to rebuild the in-memory
+service instance. The running container, if any, is untouched until
+the user clicks ``Apply & restart`` or restarts manually on the
+service's start/stop controls.
 
 Tests drive :func:`render_configure_panel` against a fake worker
 that records calls; the form rendering itself uses ``streamlit``
@@ -26,6 +26,7 @@ from collections.abc import Mapping
 from typing import Any
 
 import streamlit as st
+from pydantic import ValidationError
 
 from ...contracts import InferenceService
 from ..ports.allocator import DYNAMIC_PORT_RANGE
@@ -314,39 +315,62 @@ def _persist(
     scalars: Mapping[str, Any],
     maps: Mapping[str, Any],
 ) -> None:
-    """Write the form values to the right persistence layer.
+    """Write the form values to the service's own override file.
 
-    Scalar options land in ``user-overrides.env`` under the
-    ``GENESIS_SERVICES__<NAME>__<OPTION>`` naming the Settings page
-    already understands. Map options land in the per-service JSON
-    sidecar. The merge order inside ``Settings.options_for`` is
-    scalars-first, maps-second, so the sidecar wins for keys that
-    collide (ADR-036).
+    Every option of the service — scalars and maps alike — lands in
+    ``<config_dir>/services/<name>.overrides.json``, keyed by the option
+    name. That file is read live on every option-slice read, so the value
+    reaches the service instance, the container and the form without a
+    settings re-resolve (ADR-057).
 
-    The write is a read-modify-write scoped to this service's own
-    scalar options: the other services' keys and the non-service keys
-    are preserved, and an option the panel deliberately left out (an
-    auto-assigned port) loses its pinned override so the YAML default
-    survives. A whole-file replace would wipe every other service's
-    overrides (ADR-043 §11).
+    The flat ``user-overrides.env`` keeps the instance-wide keys. The
+    per-service keys this panel used to write there are removed on the
+    way: the panel owns them, and leaving a stale copy behind would
+    shadow the operator's later hand edit (the sidecar wins on key
+    collisions).
+
+    Keys the panel does not render — an orchestrator-pushed option
+    (ADR-046), a service's own state — are preserved: the panel replaces
+    only the options it renders, so it can still *remove* one (unticking
+    "assign automatically") without wiping the rest.
     """
+    managed = set(svc.config.option_specs)
+    current = worker.read_service_overrides(svc.name)
+    preserved = {k: v for k, v in current.items() if k not in managed}
+    worker.write_service_overrides(svc.name, {**preserved, **scalars, **maps})
+
+    # The migration: drop the per-service keys the panel used to own in
+    # the flat file. Every other key in it survives.
     prefix = f"GENESIS_SERVICES__{svc.name.upper()}__"
-    managed = {
-        f"{prefix}{name.upper()}"
-        for name, spec in svc.config.option_specs.items()
-        if spec.type not in {"env_map", "mount_map"}
-    }
-    merged = {k: v for k, v in worker.read_user_overrides().items() if k not in managed}
-    for key, value in scalars.items():
-        namespaced = f"{prefix}{key.upper()}"
-        if isinstance(value, bool):
-            merged[namespaced] = "true" if value else "false"
-        elif value is None:
-            continue
-        else:
-            merged[namespaced] = str(value)
-    worker.write_user_overrides(merged)
-    worker.write_service_overrides(svc.name, dict(maps))
+    flat_managed = {f"{prefix}{name.upper()}" for name in managed}
+    remaining = {k: v for k, v in worker.read_user_overrides().items() if k not in flat_managed}
+    worker.write_user_overrides(remaining)
+
+
+def _live_options(worker: Any, svc: DeclarativeServiceBase) -> Mapping[str, Any]:
+    """The service's on-disk option overrides, validated against its schema.
+
+    The form seeds from the instance, which is a cache of the disk; an
+    edit made outside this process (or in the API process) is invisible
+    to it. This is the disk's answer. An unreadable or invalid override
+    file produces an inline error and an empty overlay — the form falls
+    back to the instance's values rather than crashing.
+    """
+    try:
+        live = worker.read_service_overrides(svc.name)
+    except Exception as exc:  # noqa: BLE001 — surface inline
+        st.error(f"Could not read the on-disk options for {svc.name}: {exc}")
+        return {}
+    try:
+        validated = svc.options_model(**live)
+    except (TypeError, ValidationError) as exc:
+        st.error(
+            f"The on-disk options for {svc.name} are invalid — "
+            f"the form shows the last known values: {exc}"
+        )
+        return {}
+    fields = svc.options_model.model_fields
+    return {name: getattr(validated, name) for name in live if name in fields}
 
 
 # --- top-level --------------------------------------------------------------
@@ -396,6 +420,9 @@ def _open_configure_dialog(svc: InferenceService) -> None:
         return
     option_specs: Mapping[str, OptionSpec] = svc.config.option_specs
     current_options = svc.options
+    # The instance is a cache of the disk (ADR-057); the sidecar is the
+    # disk's answer for the options it overrides (ADR-057).
+    live = _live_options(worker, svc)
 
     by_group: dict[str, list[tuple[str, OptionSpec]]] = {}
     for name, spec in option_specs.items():
@@ -407,6 +434,8 @@ def _open_configure_dialog(svc: InferenceService) -> None:
         st.subheader(group)
         for name, spec in by_group[group]:
             current = getattr(current_options, name, spec.default)
+            if name in live:
+                current = live[name]
             value = _render_option(svc, name, spec, current)
             if value is None:
                 continue

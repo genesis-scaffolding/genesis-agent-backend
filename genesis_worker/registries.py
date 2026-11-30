@@ -172,7 +172,7 @@ class ServiceRegistry(_Registry):
     def __init__(self, settings: Settings, *, adopt_published_ports: bool = True) -> None:
         super().__init__(settings)
         # The option slice each instance was built from. The sidecar on
-        # disk is the authority; the instance is a cache of it (ADR-053).
+        # disk is the authority; the instance is a cache of it (ADR-057).
         self._option_inputs: dict[str, dict[str, Any]] = {}
         # One port allocator per worker (ADR-043). It owns the node-level
         # registry of allocated host ports; every service context carries
@@ -430,7 +430,7 @@ class ServiceRegistry(_Registry):
         self._instances[name] = new_svc
         # The slice the new instance was built from — recorded after the
         # swap, so a failed rebuild leaves the record matching the
-        # surviving instance (ADR-053).
+        # surviving instance (ADR-057).
         self._option_inputs[name] = deepcopy(dict(ctx.options))
         # The rebuilt spec may no longer declare an auto-port marker (the
         # user pinned a fixed port instead) — release the stale record so
@@ -440,7 +440,7 @@ class ServiceRegistry(_Registry):
             self._adopt_published_ports([new_svc])
         return new_svc
 
-    # --- option resync (ADR-053) -------------------------------------------
+    # --- option resync (ADR-057) -------------------------------------------
 
     def options_drifted(self, name: str) -> bool:
         """Whether the service's on-disk options differ from the ones it was built from.
@@ -460,7 +460,7 @@ class ServiceRegistry(_Registry):
         The sidecar is the authority for a service's options; the
         in-memory instance is a cache of it. A start is an operator-visible
         action, so it re-reads the disk and rebuilds when the two disagree
-        (ADR-053).
+        (ADR-057).
 
         Python services have no declarative rebuild path (ADR-036) — they
         are returned unchanged; their own pages write the sidecar and update

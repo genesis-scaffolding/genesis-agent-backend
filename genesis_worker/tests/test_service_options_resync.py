@@ -1,4 +1,4 @@
-"""A plain restart re-reads the service's options sidecar (ADR-053).
+"""A plain restart re-reads the service's options sidecar (ADR-057).
 
 The bug this file pins down: editing
 ``<config_dir>/services/<name>.overrides.json`` by hand and then issuing
@@ -8,7 +8,10 @@ boot.
 
 The sidecar is the authority for a service's options; the in-memory
 instance is a cache of it. Every start re-reads the disk and rebuilds the
-instance when the two disagree.
+instance when the two disagree. The flat ``user-overrides.env`` layer is
+the legacy read path; its construction-time snapshot is re-resolved on the
+same action paths, so a hand-written ``GENESIS_SERVICES__*`` key is
+honoured too.
 
 Hermetic: every path is rooted in ``tmp_path`` and the docker run is
 stubbed, so no daemon is touched.
@@ -61,6 +64,17 @@ def _write_sidecar(tmp_path: Path, values: dict[str, Any], name: str = _SERVICE)
     path = _sidecar(tmp_path, name)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(values))
+    return path
+
+
+def _flat_overrides(tmp_path: Path) -> Path:
+    return tmp_path / "config" / "user-overrides.env"
+
+
+def _write_flat_overrides(tmp_path: Path, lines: str) -> Path:
+    path = _flat_overrides(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(lines)
     return path
 
 
@@ -147,7 +161,7 @@ def test_start_after_direct_sidecar_edit_applies_the_new_env(
 # --- the instance is only replaced when something changed -------------------
 
 
-def test_restart_without_sidecar_change_keeps_the_service_instance(
+def test_restart_without_any_option_change_keeps_the_service_instance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """No drift → no rebuild → the instance keeps its identity."""
@@ -252,3 +266,126 @@ def test_restart_with_a_malformed_sidecar_fails_loudly(
 
     assert "malformed service overrides" in str(excinfo.value)
     assert str(path) in str(excinfo.value)
+
+
+# --- the legacy flat layer (ADR-057) ---------------------------------------
+
+
+def test_start_after_a_direct_flat_override_edit_applies_the_new_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hand-written flat key is honoured by the next start.
+
+    The flat layer is a construction-time snapshot; the start path
+    re-resolves it before the action, so the edit reaches the container
+    without a worker restart.
+    """
+    worker = _worker(tmp_path)
+    captured: dict[str, Any] = {}
+    _stub_docker_run(monkeypatch, captured)
+
+    # Written after the worker booted — the snapshot is stale.
+    _write_flat_overrides(tmp_path, "GENESIS_SERVICES__SPEACHES__LOG_LEVEL=debug\n")
+
+    result = worker.restart_service(_SERVICE)
+
+    assert result.ok
+    assert captured["env"]["LOG_LEVEL"] == "debug"
+
+
+def test_flat_override_removal_reverts_to_the_yaml_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Removing the flat key reverts the option to the YAML default."""
+    worker = _worker(tmp_path)
+    captured: dict[str, Any] = {}
+    _stub_docker_run(monkeypatch, captured)
+
+    _write_flat_overrides(tmp_path, "GENESIS_SERVICES__SPEACHES__LOG_LEVEL=debug\n")
+    worker.restart_service(_SERVICE)
+    assert captured["env"]["LOG_LEVEL"] == "debug"
+
+    _flat_overrides(tmp_path).unlink()
+    worker.restart_service(_SERVICE)
+
+    assert captured["env"]["LOG_LEVEL"] == "info"
+
+
+def test_refresh_service_options_preserves_constructor_supplied_slices(
+    tmp_path: Path,
+) -> None:
+    """``Settings(services={...})`` survives a refresh (ADR-034's precedence).
+
+    The constructor layer outranks every file layer, so the re-resolve
+    re-applies it on top of the freshly-read file layer.
+    """
+    settings = Settings(
+        paths=PathsSettings(
+            data_dir=tmp_path / "data",
+            config_dir=tmp_path / "config",
+            cache_dir=tmp_path / "cache",
+            state_dir=tmp_path / "state",
+            log_dir=tmp_path / "log",
+        ),
+        services={"speaches": {"log_level": "debug"}},
+    )
+
+    settings.refresh_service_options()
+
+    assert settings.services["speaches"]["log_level"] == "debug"
+
+
+def test_start_with_a_malformed_flat_override_file_fails_loudly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A corrupt flat override file fails the start — loudly, with the path."""
+    worker = _worker(tmp_path)
+    captured: dict[str, Any] = {}
+    _stub_docker_run(monkeypatch, captured)
+
+    path = _write_flat_overrides(tmp_path, "this line has no equals sign\n")
+
+    with pytest.raises(RuntimeError) as excinfo:
+        worker.restart_service(_SERVICE)
+
+    assert "malformed override" in str(excinfo.value)
+    assert str(path) in str(excinfo.value)
+
+
+def test_post_restart_with_a_malformed_flat_override_file_returns_500(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, client: TestClient
+) -> None:
+    """The route fails loudly too — 500 with the message in ``detail``."""
+    _stub_docker_run(monkeypatch, {})
+
+    path = _write_flat_overrides(tmp_path, "this line has no equals sign\n")
+
+    r = client.post(f"/v1/services/{_SERVICE}/restart")
+
+    assert r.status_code == 500
+    assert "malformed override" in r.json()["detail"]
+    assert str(path) in r.json()["detail"]
+
+
+def test_python_service_options_still_need_a_worker_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Python service has no rebuild path — its options need a worker restart.
+
+    The flat layer is re-resolved, but a Python service has no
+    declarative spec path, so the instance is not re-constructed
+    (ADR-036).
+    """
+    from genesis_worker.services.llama_swap import LlamaSwapService
+
+    monkeypatch.setattr(LlamaSwapService, "start", lambda self: StartResult(ok=True, message="m"))
+    monkeypatch.setattr(LlamaSwapService, "is_available", lambda self: True)
+    worker = _worker(tmp_path)
+    before = worker.service(_PYTHON_SERVICE)
+
+    _write_flat_overrides(tmp_path, "GENESIS_SERVICES__LLAMA_SWAP__LOG_LEVEL=debug\n")
+
+    result = worker.restart_service(_PYTHON_SERVICE)
+
+    assert result.ok
+    assert worker.service(_PYTHON_SERVICE) is before
