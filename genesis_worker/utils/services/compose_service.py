@@ -391,11 +391,17 @@ class ComposeService(DeclarativeServiceBase[ComposeServiceConfig]):
         # never hits a half-pulled stack. The UI install axis still records
         # version selections; this just guarantees the whole stack exists
         # before ``up``.
+        #
+        # The pull is skipped when every rendered image is already present
+        # locally: ``docker compose up -d`` pulls only what is missing, and
+        # a stop-all / restart-all cycle must not re-check the registry for
+        # every stack on the node (ADR-050).
         self._render_compose_file(ports=self.port_binder().resolver())
 
-        pull = self._stack.pull()
-        if not pull.ok:
-            return pull
+        if not all(DockerContainer.image_present(img) for img in self._stack_images()):
+            pull = self._stack.pull()
+            if not pull.ok:
+                return pull
 
         return self._stack.up(env=self._compose_process_env())
 

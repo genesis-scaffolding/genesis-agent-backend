@@ -72,7 +72,140 @@ class SettingSnapshot:
     override_path: Path | None = None  # path field (None for scalars)
 
 
+@dataclass(frozen=True)
+class BackupArchive:
+    """One stored node backup archive (ADR-050)."""
+
+    name: str
+    path: Path
+    size_bytes: int
+    created_at: str
+    sha256: str | None = None
+    verified: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "path": str(self.path),
+            "size_bytes": self.size_bytes,
+            "created_at": self.created_at,
+            "sha256": self.sha256,
+            "verified": self.verified,
+        }
+
+
+@dataclass(frozen=True)
+class BackupReport:
+    """The outcome of one backup or restore run (ADR-050)."""
+
+    kind: str  # "backup" | "restore"
+    ok: bool
+    started_at: str
+    finished_at: str
+    message: str = ""
+    archive_name: str | None = None
+    archive_path: str | None = None
+    size_bytes: int = 0
+    file_count: int = 0
+    verified: bool = False
+    stopped_services: tuple[str, ...] = ()
+    restarted_services: tuple[str, ...] = ()
+    failures: tuple[str, ...] = ()
+    # The pre-restore copies, kept when a restart failed. A restore that
+    # breaks the node must not also destroy the state it restored over.
+    kept_copies: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "ok": self.ok,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "message": self.message,
+            "archive_name": self.archive_name,
+            "archive_path": self.archive_path,
+            "size_bytes": self.size_bytes,
+            "file_count": self.file_count,
+            "verified": self.verified,
+            "stopped_services": list(self.stopped_services),
+            "restarted_services": list(self.restarted_services),
+            "failures": list(self.failures),
+            "kept_copies": list(self.kept_copies),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> BackupReport:
+        return cls(
+            kind=str(raw.get("kind", "")),
+            ok=bool(raw.get("ok", False)),
+            started_at=str(raw.get("started_at", "")),
+            finished_at=str(raw.get("finished_at", "")),
+            message=str(raw.get("message", "")),
+            archive_name=raw.get("archive_name"),
+            archive_path=raw.get("archive_path"),
+            size_bytes=int(raw.get("size_bytes", 0) or 0),
+            file_count=int(raw.get("file_count", 0) or 0),
+            verified=bool(raw.get("verified", False)),
+            stopped_services=tuple(str(s) for s in raw.get("stopped_services", []) or []),
+            restarted_services=tuple(str(s) for s in raw.get("restarted_services", []) or []),
+            failures=tuple(str(s) for s in raw.get("failures", []) or []),
+            kept_copies=tuple(str(s) for s in raw.get("kept_copies", []) or []),
+        )
+
+
+@dataclass(frozen=True)
+class BackupJobView:
+    """The on-disk state of one backup job (ADR-050).
+
+    The job state lives on disk so a job started in the API process is
+    visible in the UI process — the on-disk state is authoritative, the
+    in-memory copy is a cache.
+    """
+
+    id: str
+    kind: str
+    state: str  # "running" | "complete" | "failed" | "cancelled"
+    phase: str
+    created_at: str
+    updated_at: str
+    pid: int = 0
+    log: tuple[str, ...] = ()
+    report: BackupReport | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "kind": self.kind,
+            "state": self.state,
+            "phase": self.phase,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "pid": self.pid,
+            "log": list(self.log),
+            "report": self.report.to_dict() if self.report else None,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> BackupJobView:
+        report_raw = raw.get("report")
+        report = BackupReport.from_dict(report_raw) if isinstance(report_raw, dict) else None
+        return cls(
+            id=str(raw.get("id", "")),
+            kind=str(raw.get("kind", "")),
+            state=str(raw.get("state", "")),
+            phase=str(raw.get("phase", "")),
+            created_at=str(raw.get("created_at", "")),
+            updated_at=str(raw.get("updated_at", "")),
+            pid=int(raw.get("pid", 0) or 0),
+            log=tuple(str(line) for line in raw.get("log", []) or []),
+            report=report,
+        )
+
+
 __all__ = [
+    "BackupArchive",
+    "BackupJobView",
+    "BackupReport",
     "MachineMetrics",
     "ServiceInfo",
     "SettingSnapshot",

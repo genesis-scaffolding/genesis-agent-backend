@@ -470,9 +470,92 @@ class StopResultSchema(BaseModel):
         return cls(ok=bool(r.ok), message=str(r.message))
 
 
+# --- backups (ADR-050) -------------------------------------------------------
+
+
+class BackupArchiveSchema(BaseModel):
+    """One stored node backup archive."""
+
+    name: str
+    size_bytes: int
+    created_at: str
+    sha256: str | None = None
+    verified: bool = False
+
+
+class BackupJobSchema(BaseModel):
+    """One backup job's state, progress log and report."""
+
+    id: str
+    kind: str
+    state: str
+    phase: str
+    created_at: str
+    updated_at: str
+    log: list[str] = []
+    report: dict[str, Any] | None = None
+
+    @classmethod
+    def from_view(cls, job: Any) -> BackupJobSchema:
+        return cls(
+            id=job.id,
+            kind=job.kind,
+            state=job.state,
+            phase=job.phase,
+            created_at=job.created_at,
+            updated_at=job.updated_at,
+            log=list(job.log),
+            report=job.report.to_dict() if job.report else None,
+        )
+
+
+class BackupStatusSchema(BaseModel):
+    """The whole backup status: settings, archives, last report, in-flight job."""
+
+    settings: dict[str, Any]
+    archives: list[BackupArchiveSchema]
+    last_report: dict[str, Any] | None = None
+    job: BackupJobSchema | None = None
+
+
+class BackupStartRequest(BaseModel):
+    """Body for ``POST /v1/backups``.
+
+    ``include_vaults`` opts this one run into the model and media vaults.
+    Omitted means "use the standing setting".
+    """
+
+    include_vaults: bool | None = None
+
+
+class BackupRestoreRequest(BaseModel):
+    """Body for ``POST /v1/backups/restore``.
+
+    ``confirm`` must be true — a restore replaces live data and never
+    happens silently. ``allow_host_mismatch`` lifts the check that the
+    archive was taken on this node.
+    """
+
+    archive: str
+    confirm: bool = False
+    allow_host_mismatch: bool = False
+
+
+class BackupJobAcceptedSchema(BaseModel):
+    """Body for the endpoints that start a run."""
+
+    job_id: str
+
+
 __all__ = [
     "AcquireProgressSchema",
     "AcquireViewSchema",
+    "BackupArchiveSchema",
+    "BackupJobAcceptedSchema",
+    "BackupJobSchema",
+    "BackupRestoreRequest",
+    "BackupStartRequest",
+    "BackupStatusSchema",
     "CatalogBySourceSchema",
     "CatalogSchema",
     "ConfigMaterialiseRequest",

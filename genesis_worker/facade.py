@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import socket
 import threading
 import uuid
 from pathlib import Path
@@ -20,8 +21,20 @@ from .contracts import (
     ServiceCapabilityError,
 )
 from .registries import ServiceRegistry, SourceRegistry
-from .utils.config_overrides import read_user_overrides, write_user_overrides
-from .utils.models import ServiceInfo, SettingSnapshot, SourceInfo
+from .utils.backups.job import BackupJobManager, JobContext
+from .utils.backups.quiesce import ServiceHandle
+from .utils.backups.runner import BackupRunRequest, RestoreRunRequest, run_backup, run_restore
+from .utils.backups.scope import ScopeEntry, ServiceRoots, resolve_scope
+from .utils.backups.settings import EffectiveBackupSettings, resolve_backup_settings
+from .utils.config_overrides import (
+    backup_settings_path,
+    read_backup_settings,
+    read_user_overrides,
+    write_backup_settings,
+    write_user_overrides,
+)
+from .utils.models import BackupArchive, BackupJobView, ServiceInfo, SettingSnapshot, SourceInfo
+from .utils.state.backups import read_backup_state
 
 if TYPE_CHECKING:
     from .settings import PathsSettings, Settings
@@ -75,6 +88,10 @@ class GenesisWorker:
         # acquires non-blocking; a second caller gets
         # :class:`InstallInProgressError` immediately rather than queueing.
         self._install_locks: dict[str, threading.Lock] = {}
+
+        # The backup job manager (ADR-050). The job's state lives on disk,
+        # so a run started here is visible to the other worker process.
+        self._backup_jobs = BackupJobManager(self._settings.paths.state_dir)
 
     # --- Settings -----------------------------------------------------------
 
@@ -198,6 +215,9 @@ class GenesisWorker:
         self._service_registry = new_services
         self._catalog_service = new_catalog_service
         self._catalog_cache = None
+        # The backup job manager points at the state dir — it moves with
+        # it (ADR-050).
+        self._backup_jobs = BackupJobManager(new_settings.paths.state_dir)
 
     def snapshot_settings(self) -> list[SettingSnapshot]:
         """Framework knobs the Settings page renders, with their resolved
@@ -225,6 +245,11 @@ class GenesisWorker:
                 paths.media_vault_path or paths.resolved_media_vault_path,
                 "GENESIS_PATHS__MEDIA_VAULT_PATH",
             ),
+            (
+                "backup_path",
+                paths.backup_path or paths.resolved_backup_path,
+                "GENESIS_PATHS__BACKUP_PATH",
+            ),
             ("data_dir", paths.data_dir, "GENESIS_PATHS__DATA_DIR"),
             ("config_dir", paths.config_dir, "GENESIS_PATHS__CONFIG_DIR"),
             ("cache_dir", paths.cache_dir, "GENESIS_PATHS__CACHE_DIR"),
@@ -240,6 +265,34 @@ class GenesisWorker:
                     source=source,
                     override_key=env_key,
                     override_path=value,
+                )
+            )
+
+        # Backup knobs (ADR-050). The scalars ride the same override
+        # layer as the paths, so the page's "Save overrides" button
+        # covers them.
+        backup_knobs: list[tuple[str, Any, str]] = [
+            ("backup.keep", self._settings.backup.keep, "GENESIS_BACKUP__KEEP"),
+            (
+                "backup.restart_batch",
+                self._settings.backup.restart_batch,
+                "GENESIS_BACKUP__RESTART_BATCH",
+            ),
+            (
+                "backup.stop_timeout_s",
+                self._settings.backup.stop_timeout_s,
+                "GENESIS_BACKUP__STOP_TIMEOUT_S",
+            ),
+        ]
+        for name, value, env_key in backup_knobs:
+            source = self._classify_source(env_key, env_overrides, value)
+            snapshots.append(
+                SettingSnapshot(
+                    name=name,
+                    value=value,
+                    source=source,
+                    override_key=env_key,
+                    override_path=None,
                 )
             )
 
@@ -667,6 +720,270 @@ class GenesisWorker:
 
         return _collect()
 
+    # --- Backups (ADR-050) ---------------------------------------------------
+
+    @property
+    def backup_jobs(self) -> BackupJobManager:
+        """The backup job manager — the on-disk job states live under it."""
+        return self._backup_jobs
+
+    def backup_settings(self) -> EffectiveBackupSettings:
+        """The effective backup settings: the env layer's scalars plus the sidecar's lists."""
+        raw = read_backup_settings(backup_settings_path(self._settings.paths.config_dir))
+        scalars = self._settings.backup
+        return resolve_backup_settings(
+            keep=scalars.keep,
+            restart_batch=scalars.restart_batch,
+            stop_timeout_s=scalars.stop_timeout_s,
+            sidecar=raw,
+        )
+
+    def read_backup_settings(self) -> dict[str, Any]:
+        """The node-level backup settings sidecar as a dict."""
+        return read_backup_settings(backup_settings_path(self._settings.paths.config_dir))
+
+    def write_backup_settings(self, values: dict[str, Any]) -> None:
+        """Atomic write of the node-level backup settings sidecar."""
+        write_backup_settings(backup_settings_path(self._settings.paths.config_dir), values)
+
+    def backup_path(self) -> Path:
+        """Where the archives live."""
+        return self._settings.paths.resolved_backup_path
+
+    def _service_roots(self) -> list[ServiceRoots]:
+        """Every registered service's worker-side directories."""
+        paths = self._settings.paths
+        roots: list[ServiceRoots] = []
+        for svc in self._service_registry.all():
+            slug = svc.name.replace("_", "-")
+            roots.append(
+                ServiceRoots(
+                    name=svc.name,
+                    slug=slug,
+                    data_dir=paths.data_dir / slug,
+                    config_dir=paths.config_dir / slug,
+                    state_dir=paths.state_dir / slug,
+                    overrides_path=(paths.config_dir / "services" / f"{svc.name}.overrides.json"),
+                )
+            )
+        return roots
+
+    def backup_scope(self, *, include_vaults: bool | None = None) -> list[ScopeEntry]:
+        """The scope one run would archive.
+
+        ``include_vaults`` overrides the standing opt-in for this one
+        call — the vaults are huge, so they are per-invocation.
+        """
+        from dataclasses import replace
+
+        settings = self.backup_settings()
+        scope_settings = settings.scope
+        if include_vaults is not None:
+            scope_settings = replace(scope_settings, include_vaults=include_vaults)
+        vault_paths: list[Path] = []
+        if scope_settings.include_vaults:
+            vault_paths = [
+                self._settings.paths.resolved_vault_path,
+                self._settings.paths.resolved_media_vault_path,
+            ]
+        return resolve_scope(
+            self._service_roots(),
+            scope_settings,
+            enabled=sorted(self._service_registry.enabled_names()),
+            vault_paths=vault_paths,
+        )
+
+    def backup_archives(self) -> list[BackupArchive]:
+        """The stored archives, newest first."""
+        from .utils.backups.rotate import is_managed_archive
+
+        backup_dir = self.backup_path()
+        state = read_backup_state(self._settings.paths.state_dir)
+        known = {record.name: record for record in state.archives}
+        out: list[BackupArchive] = []
+        try:
+            paths = sorted(backup_dir.iterdir())
+        except OSError:
+            return []
+        for path in paths:
+            if not path.is_file() or not path.name.endswith(".tar.gz"):
+                continue
+            record = known.get(path.name)
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            out.append(
+                BackupArchive(
+                    name=path.name,
+                    path=path,
+                    size_bytes=size,
+                    created_at=record.created_at if record else "",
+                    sha256=record.sha256 if record else None,
+                    verified=bool(record.verified) if record else False,
+                )
+            )
+        out.sort(key=lambda a: (is_managed_archive(a.name), a.name), reverse=True)
+        return out
+
+    def backup_status(self) -> dict[str, Any]:
+        """The whole status: the settings, the archives, the last report, the in-flight job."""
+        state = read_backup_state(self._settings.paths.state_dir)
+        in_flight = self._backup_jobs.in_flight()
+        return {
+            "settings": self.backup_settings().to_dict(),
+            "archives": [archive.to_dict() for archive in self.backup_archives()],
+            "last_report": state.last_report or None,
+            "job": in_flight[0].to_dict() if in_flight else None,
+        }
+
+    def backup_job(self, job_id: str) -> BackupJobView | None:
+        """One job's state, progress log and report."""
+        return self._backup_jobs.get(job_id)
+
+    def _backup_handles(self) -> list[ServiceHandle]:
+        """The enabled services, as quiesce handles."""
+        return list(self._service_registry.enabled())
+
+    def start_backup(self, *, include_vaults: bool | None = None) -> str:
+        """Start a backup run. Returns the job id.
+
+        Raises:
+            BackupInProgressError: a run is already in flight on this node.
+        """
+        from .utils.backups.job import BackupInProgressError
+
+        if self._backup_jobs.in_flight():
+            raise BackupInProgressError("a backup run is already in flight on this node")
+
+        settings = self.backup_settings()
+        entries = self.backup_scope(include_vaults=include_vaults)
+        backup_dir = self.backup_path()
+        state_dir = self._settings.paths.state_dir
+        services = self._backup_handles()
+        hostname = socket.gethostname()
+
+        def work(context: JobContext) -> Any:
+            request = BackupRunRequest(
+                backup_dir=backup_dir,
+                state_dir=state_dir,
+                entries=entries,
+                services=services,
+                keep=settings.keep,
+                restart_batch=settings.restart_batch,
+                stop_timeout_s=settings.stop_timeout_s,
+                exclude_globs=settings.scope.exclude_globs,
+                hostname=hostname,
+                worker_version=_worker_version(),
+            )
+            return run_backup(
+                request,
+                log=context.log,
+                is_cancelled=context.cancelled,
+            )
+
+        return self._backup_jobs.start("backup", work)
+
+    def start_restore(
+        self, archive_name: str, *, confirm: bool, allow_host_mismatch: bool = False
+    ) -> str:
+        """Restore a stored archive. Returns the job id.
+
+        Raises:
+            ValueError: the confirmation was not given, or the archive
+                does not exist.
+            BackupInProgressError: a run is already in flight.
+        """
+        from .utils.backups.job import BackupInProgressError
+
+        if not confirm:
+            raise ValueError("a restore needs an explicit confirmation")
+        if self._backup_jobs.in_flight():
+            raise BackupInProgressError("a backup run is already in flight on this node")
+
+        archive = self._resolve_archive(archive_name)
+        settings = self.backup_settings()
+        backup_dir = self.backup_path()
+        state_dir = self._settings.paths.state_dir
+        services = self._backup_handles()
+        hostname = socket.gethostname()
+        paths = self._settings.paths
+        # The roots the archive's recorded source paths must sit under.
+        # The operator's extra paths are part of the scope, so they are
+        # allowed too.
+        allowed_roots = [paths.data_dir, paths.config_dir, paths.state_dir]
+        allowed_roots.extend(entry.source for entry in self.backup_scope() if entry.kind == "extra")
+
+        def work(context: JobContext) -> Any:
+            request = RestoreRunRequest(
+                backup_dir=backup_dir,
+                state_dir=state_dir,
+                archive=archive,
+                services=services,
+                restart_batch=settings.restart_batch,
+                stop_timeout_s=settings.stop_timeout_s,
+                allowed_roots=allowed_roots,
+                allow_host_mismatch=allow_host_mismatch,
+                hostname=hostname,
+            )
+            return run_restore(
+                request,
+                log=context.log,
+                is_cancelled=context.cancelled,
+            )
+
+        return self._backup_jobs.start("restore", work)
+
+    def backup_archive_path(self, archive_name: str) -> Path:
+        """The archive's path inside the backup directory.
+
+        Raises:
+            ValueError: the name is not one of the stored archives (a
+                path that escapes the backup directory is refused too).
+        """
+        return self._resolve_archive(archive_name)
+
+    def save_uploaded_archive(self, payload: bytes, filename: str) -> str:
+        """Write an uploaded archive into the backup directory.
+
+        Returns the archive's name. The restore then takes the same
+        path as a stored archive.
+        """
+        backup_dir = self.backup_path()
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        name = Path(filename or "uploaded.tar.gz").name.replace("/", "_")
+        if not name.endswith(".tar.gz"):
+            name += ".tar.gz"
+        target = backup_dir / name
+        target.write_bytes(payload)
+        target.chmod(0o600)
+        return target.name
+
+    def _resolve_archive(self, archive_name: str) -> Path:
+        """The archive's path inside the backup directory. Refuses a traversal."""
+        backup_dir = self.backup_path()
+        candidate = (backup_dir / archive_name).resolve()
+        try:
+            candidate.relative_to(backup_dir.resolve())
+        except (ValueError, OSError) as exc:
+            raise ValueError(f"unknown archive: {archive_name}") from exc
+        if not candidate.is_file():
+            raise ValueError(f"unknown archive: {archive_name}")
+        return candidate
+
+
+def _worker_version() -> str:
+    """The worker's version string, for the archive manifest."""
+    try:
+        from importlib.metadata import PackageNotFoundError, version
+
+        try:
+            return version("my-agent-backend")
+        except PackageNotFoundError:
+            return "0.0.0"
+    except ImportError:  # pragma: no cover — importlib.metadata is stdlib on 3.11
+        return "0.0.0"
+
 
 def _build_settings(paths: PathsSettings | None = None) -> Settings:
     """Build a fresh ``Settings`` instance from current env + overrides.
@@ -711,6 +1028,7 @@ def _merge_paths_with_overrides(paths: PathsSettings) -> PathsSettings:
     mapping = {
         "GENESIS_PATHS__VAULT_PATH": "vault_path",
         "GENESIS_PATHS__MEDIA_VAULT_PATH": "media_vault_path",
+        "GENESIS_PATHS__BACKUP_PATH": "backup_path",
         "GENESIS_PATHS__DATA_DIR": "data_dir",
         "GENESIS_PATHS__CONFIG_DIR": "config_dir",
         "GENESIS_PATHS__CACHE_DIR": "cache_dir",

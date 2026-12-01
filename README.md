@@ -109,6 +109,35 @@ The container runs as `PUID:1000 PGID:1000` by default. The service auto-derives
 - **Snapshot rotation.** The yaml stores catalog-relative identity (`source`, `entry`, `piece` filename), not resolved blob paths. HF snapshot rotations that keep the filename intact don't break symlinks.
 - **Cross-filesystem traversal.** Symlinks crossing mount points (e.g. vault on one disk, files on another) work but may be slow on networked filesystems.
 
+## Backups
+
+The worker can archive the node's service data, configuration and state into one
+rotated archive per run, and restore it. ADR-050.
+
+- **Where:** the Settings page → the **Backup** section. It shows the archive
+  list, the effective settings, and the actions (back up now, download, restore,
+  restore from a file).
+- **What is archived:** every enabled service's `data/<slug>`,
+  `config/<slug>`, `config/services/<name>.overrides.json` and `state/<slug>`
+  directories. The scope is derived from the service registry — no spec change.
+  The worker's own node-level state files (`enabled_services.yaml`,
+  `port_allocations.yaml`, `catalog.json`) are deliberately not archived.
+- **The cost:** every running service is stopped while the archive is built and
+  restarted in batches afterwards. A backup is not zero-downtime.
+- **Settings:** `GENESIS_BACKUP__KEEP` (7), `GENESIS_BACKUP__RESTART_BATCH` (2),
+  `GENESIS_BACKUP__STOP_TIMEOUT_S` (30) and `GENESIS_PATHS__BACKUP_PATH` ride the
+  override layer; the list-shaped knobs (which services, which extra paths, which
+  excludes) live in `<config_dir>/backup.json`.
+- **API:** `GET /v1/backups`, `GET /v1/backups/archives`,
+  `GET /v1/backups/archives/{name}/download`, `POST /v1/backups`,
+  `POST /v1/backups/restore`, `POST /v1/backups/restore/upload` and
+  `GET /v1/backups/jobs/{job_id}`. The contract is frozen in
+  [docs/notes/node-backup-contract.md](docs/notes/node-backup-contract.md).
+
+The archives hold secrets (the vaultwarden admin token, the paperless database
+password): the directory is `0700`, every archive is `0600`, and a downloaded
+archive is a credential.
+
 ## What it does
 
 Walks a local models directory, builds a YAML catalog, and uses a small recipe file to generate a llama-swap config. Adding a new model usually means dropping the GGUF on disk and adding a few lines to `recipes.yaml`.

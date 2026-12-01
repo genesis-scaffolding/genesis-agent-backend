@@ -109,6 +109,10 @@ class PathsSettings(BaseModel):
 
     vault_path: Path | None = None
     media_vault_path: Path | None = None
+    # Where the node's backup archives live (ADR-050). Unset defaults under
+    # the data dir; the archives hold service secrets, so the directory is
+    # created 0700 and every archive is written 0600.
+    backup_path: Path | None = None
 
     @property
     def resolved_vault_path(self) -> Path:
@@ -127,6 +131,12 @@ class PathsSettings(BaseModel):
         if self.media_vault_path is not None:
             return self.media_vault_path
         return Path.home() / "media"
+
+    @property
+    def resolved_backup_path(self) -> Path:
+        if self.backup_path is not None:
+            return self.backup_path
+        return self.data_dir / "backups"
 
     @property
     def resolved_repo_root(self) -> Path:
@@ -150,6 +160,19 @@ def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]
     return out
 
 
+class BackupSettings(BaseModel):
+    """The backup knobs that ride the env / override layer (ADR-050).
+
+    The list-shaped knobs (which services, which extra paths, which
+    excludes) live in the node-level JSON sidecar instead — see
+    ``utils.config_overrides.backup_settings_path``.
+    """
+
+    keep: int = 7
+    restart_batch: int = 2
+    stop_timeout_s: int = 30
+
+
 class Settings(BaseSettings):
     """Runtime configuration for the Genesis Worker.
 
@@ -168,6 +191,7 @@ class Settings(BaseSettings):
     )
 
     paths: PathsSettings = Field(default_factory=PathsSettings)
+    backup: BackupSettings = Field(default_factory=BackupSettings)
     sources: dict[str, dict[str, Any]] = Field(default_factory=dict)
     services: dict[str, dict[str, Any]] = Field(default_factory=dict)
     secrets: SecretsSettings = Field(default_factory=SecretsSettings)
@@ -299,6 +323,7 @@ def user_overrides_path(settings_paths: PathsSettings) -> Path:
 
 
 __all__ = [
+    "BackupSettings",
     "PathsSettings",
     "SecretsAccessor",
     "SecretsSettings",

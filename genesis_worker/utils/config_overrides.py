@@ -30,6 +30,11 @@ _FILE_MODE = 0o600
 # Directory under ``config_dir`` that holds per-service override sidecars.
 SERVICE_OVERRIDES_DIRNAME = "services"
 
+# Node-level backup settings sidecar (ADR-050). The scalar knobs ride the
+# env / override layer; the list-shaped ones (which services, which extra
+# paths, which excludes) live here.
+BACKUP_SETTINGS_FILENAME = "backup.json"
+
 
 def read_user_overrides(path: Path) -> dict[str, str]:
     """Parse a dotenv file into a dict. Missing file → empty dict.
@@ -135,11 +140,68 @@ def write_service_overrides(path: Path, values: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+# --- node-level backup settings sidecar (ADR-050) ---------------------------
+
+
+def backup_settings_path(config_dir: Path) -> Path:
+    """Path to the node-level backup settings sidecar.
+
+    Lives at ``<config_dir>/backup.json``. The scalar knobs ride the
+    env / override layer (``GENESIS_BACKUP__*``); this file carries the
+    list-shaped ones.
+    """
+    return config_dir / BACKUP_SETTINGS_FILENAME
+
+
+def read_backup_settings(path: Path) -> dict[str, Any]:
+    """Parse the node-level backup settings sidecar. Missing file → empty dict.
+
+    Malformed JSON raises with the parser's line / column so the caller
+    can point the operator at the offending entry — a corrupt scope
+    definition must fail loudly rather than silently archive the wrong
+    thing.
+    """
+    if not path.is_file():
+        return {}
+    try:
+        text = path.read_text()
+    except OSError as exc:
+        raise OSError(f"cannot read backup settings at {path}: {exc}") from exc
+    try:
+        loaded = json.loads(text) if text.strip() else {}
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"malformed backup settings at {path}: {exc}") from exc
+    if not isinstance(loaded, dict):
+        raise TypeError(
+            f"malformed backup settings at {path}: expected a JSON object, "
+            f"got {type(loaded).__name__}"
+        )
+    return loaded
+
+
+def write_backup_settings(path: Path, values: dict[str, Any]) -> None:
+    """Atomic write of the node-level backup settings sidecar (mode 0o600).
+
+    Writes through a sibling ``.tmp`` so a crash mid-write can't
+    truncate the existing file. Sorted keys keep diffs stable.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(values, indent=2, sort_keys=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(payload)
+    tmp.chmod(_FILE_MODE)
+    os.replace(tmp, path)
+
+
 __all__ = [
+    "BACKUP_SETTINGS_FILENAME",
     "SERVICE_OVERRIDES_DIRNAME",
+    "backup_settings_path",
+    "read_backup_settings",
     "read_service_overrides",
     "read_user_overrides",
     "service_overrides_path",
+    "write_backup_settings",
     "write_service_overrides",
     "write_user_overrides",
 ]

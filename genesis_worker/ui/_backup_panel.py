@@ -1,0 +1,322 @@
+"""The Backup section of the Settings page (ADR-050).
+
+One section, four blocks: the status, the live progress of an in-flight
+run, the settings, and the actions (back up now, download, restore,
+restore from a file).
+
+The scalar knobs (``keep``, ``restart_batch``, the grace timeout, the
+archive location) are stored in the override file — the same store the
+Settings page's "Save overrides" button writes — so a hand-edited
+``GENESIS_BACKUP__KEEP=14`` and this form are the same knob. The
+list-shaped knobs (which services, which extra paths, which excludes)
+live in the node-level JSON sidecar.
+
+A backup stops every running service while the archive is built, and a
+restore replaces live data: both actions are behind an explicit
+confirmation that names what is affected.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import streamlit as st
+
+from genesis_worker.ui._render import format_bytes
+from genesis_worker.utils.backups.scope import scope_bytes
+from genesis_worker.utils.backups.settings import DEFAULT_EXCLUDE_GLOBS
+
+_OVERRIDE_KEYS = {
+    "keep": "GENESIS_BACKUP__KEEP",
+    "restart_batch": "GENESIS_BACKUP__RESTART_BATCH",
+    "stop_timeout_s": "GENESIS_BACKUP__STOP_TIMEOUT_S",
+    "backup_path": "GENESIS_PATHS__BACKUP_PATH",
+}
+
+
+def _running_names(worker: Any) -> list[str]:
+    """The display names of the services that are running right now."""
+    out: list[str] = []
+    for info in worker.list_enabled_services():
+        if worker.service(info.name).is_running():
+            out.append(info.display_name)
+    return out
+
+
+def _render_status(worker: Any) -> None:
+    status = worker.backup_status()
+    archives = status.get("archives") or []
+    settings = status.get("settings") or {}
+    last = status.get("last_report")
+
+    cols = st.columns(3)
+    cols[0].metric("Archives kept", len(archives))
+    cols[1].metric("Rotate after", settings.get("keep", 7))
+    cols[2].metric("Restart batch", settings.get("restart_batch", 2))
+
+    if last:
+        outcome = "ok" if last.get("ok") else "failed"
+        st.caption(
+            f"Last run ({last.get('kind', '?')}): {outcome} — "
+            f"{last.get('message', '')} at {last.get('finished_at', '')}"
+        )
+        if last.get("kept_copies"):
+            st.warning(
+                "The last restore kept its pre-restore copies: "
+                + ", ".join(str(p) for p in last["kept_copies"])
+            )
+    else:
+        st.caption("No backup has run yet.")
+
+    if not archives:
+        st.caption("No archives stored yet.")
+        return
+    rows = [
+        {
+            "Name": a.get("name", ""),
+            "Size": format_bytes(int(a.get("size_bytes", 0))),
+            "Created": a.get("created_at", ""),
+            "Verified": "yes" if a.get("verified") else "no",
+        }
+        for a in archives
+    ]
+    st.dataframe(rows, hide_index=True, width="stretch")
+
+
+def _render_progress(worker: Any) -> None:
+    jobs = worker.backup_jobs.in_flight()
+    if not jobs:
+        return
+    job = jobs[0]
+
+    @st.fragment(run_every="5s")
+    def _progress(job_id: str = job.id) -> None:
+        current = worker.backup_job(job_id)
+        if current is None:
+            return
+        st.markdown(f"**{current.kind} in progress** — {current.phase}")
+        if current.log:
+            st.code("\n".join(current.log[-20:]))
+        if current.state != "running":
+            st.rerun(scope="app")
+
+    _progress()
+
+
+def _render_settings(worker: Any) -> None:
+    settings = worker.backup_settings()
+    services = sorted(info.name for info in worker.list_enabled_services())
+    include = list(settings.scope.services_include)
+    exclude = list(settings.scope.services_exclude)
+    include_paths = "\n".join(settings.scope.include_paths)
+    exclude_globs = "\n".join(settings.scope.exclude_globs)
+    paths = worker.settings.paths
+
+    with st.form("backup-settings"):
+        st.text_input(
+            "Archive location",
+            value=str(paths.backup_path or paths.resolved_backup_path),
+            key="backup-path",
+        )
+        st.number_input(
+            "Archives to keep",
+            min_value=1,
+            value=int(settings.keep),
+            step=1,
+            key="backup-keep",
+        )
+        st.number_input(
+            "Services restarted at a time",
+            min_value=1,
+            value=int(settings.restart_batch),
+            step=1,
+            key="backup-restart-batch",
+        )
+        st.number_input(
+            "Grace period per stop (seconds)",
+            min_value=0,
+            value=int(settings.stop_timeout_s),
+            step=1,
+            key="backup-stop-timeout",
+        )
+        st.multiselect(
+            "Services to include (empty = every enabled service)",
+            options=services,
+            default=[s for s in include if s in services],
+            key="backup-include",
+        )
+        st.multiselect(
+            "Services to exclude",
+            options=services,
+            default=[s for s in exclude if s in services],
+            key="backup-exclude",
+        )
+        st.text_area(
+            "Extra paths to include (one absolute path per line)",
+            value=include_paths,
+            key="backup-include-paths",
+            height=80,
+        )
+        st.text_area(
+            "Paths to exclude (one glob per line)",
+            value=exclude_globs,
+            key="backup-exclude-globs",
+            height=80,
+        )
+        st.checkbox(
+            "Include the model and media vaults",
+            value=bool(settings.scope.include_vaults),
+            key="backup-include-vaults",
+        )
+        submitted = st.form_submit_button("Save backup settings", type="primary")
+
+    if not submitted:
+        return
+
+    overrides = dict(worker.read_user_overrides())
+    overrides[_OVERRIDE_KEYS["keep"]] = str(st.session_state["backup-keep"])
+    overrides[_OVERRIDE_KEYS["restart_batch"]] = str(st.session_state["backup-restart-batch"])
+    overrides[_OVERRIDE_KEYS["stop_timeout_s"]] = str(st.session_state["backup-stop-timeout"])
+    overrides[_OVERRIDE_KEYS["backup_path"]] = str(st.session_state["backup-path"])
+
+    sidecar = {
+        "services": {
+            "include": list(st.session_state["backup-include"]),
+            "exclude": list(st.session_state["backup-exclude"]),
+        },
+        "include_paths": [
+            line.strip()
+            for line in str(st.session_state["backup-include-paths"]).splitlines()
+            if line.strip()
+        ],
+        "exclude_globs": [
+            line.strip()
+            for line in str(st.session_state["backup-exclude-globs"]).splitlines()
+            if line.strip()
+        ],
+        "include_vaults": bool(st.session_state["backup-include-vaults"]),
+    }
+
+    try:
+        worker.write_user_overrides(overrides)
+        worker.write_backup_settings(sidecar)
+        worker.refresh_config()
+    except Exception as exc:  # noqa: BLE001 — surface inline
+        st.error(f"The backup settings could not be saved: {exc}")
+        return
+    st.success("Backup settings saved.")
+    st.rerun()
+
+
+def _render_actions(worker: Any) -> None:
+    running = _running_names(worker)
+    scope = worker.backup_scope()
+    estimate = scope_bytes(scope)
+
+    st.subheader("Back up now")
+    if running:
+        st.warning(
+            "A backup stops every running service while the archive is built: "
+            + ", ".join(running)
+            + ". The services are restarted in batches afterwards."
+        )
+    else:
+        st.info("No service is running — a backup will not interrupt anything.")
+    st.caption(f"Scope: {len(scope)} entries, roughly {format_bytes(estimate)} before compression.")
+    confirmed = st.checkbox("I understand the services will be stopped", key="backup-confirm-run")
+    if confirmed and st.button("Back up now", key="backup-start", type="primary"):
+        try:
+            job_id = worker.start_backup()
+        except Exception as exc:  # noqa: BLE001 — surface inline
+            st.error(f"The backup could not be started: {exc}")
+        else:
+            st.success(f"Backup started — job {job_id}.")
+            st.rerun()
+
+    st.divider()
+    st.subheader("Restore")
+    st.warning(
+        "A restore replaces the node's live service data with the archive's. "
+        "The replaced data is kept until the services come back up."
+    )
+    archives = worker.backup_status().get("archives") or []
+    for archive in archives:
+        name = str(archive.get("name", ""))
+        cols = st.columns([4, 1, 1])
+        cols[0].markdown(f"`{name}`")
+        with cols[1]:
+            st.download_button(
+                "Download",
+                data=_archive_bytes(worker, name),
+                file_name=name,
+                mime="application/gzip",
+                key=f"backup-download-{name}",
+            )
+        with cols[2]:
+            if st.button("Restore", key=f"backup-restore-{name}"):
+                st.session_state[f"backup-restore-confirm-{name}"] = True
+        if st.session_state.get(f"backup-restore-confirm-{name}"):
+            st.error(
+                f"Restoring {name} replaces the live data of "
+                f"{int(archive.get('size_bytes', 0))} bytes worth of archive. "
+                "The services are stopped, the data is swapped, and they are "
+                "restarted in batches."
+            )
+            allow_other_host = st.checkbox(
+                "Allow an archive taken on another node",
+                key=f"backup-restore-other-host-{name}",
+            )
+            if st.button("Yes, restore this archive", key=f"backup-restore-yes-{name}"):
+                try:
+                    job_id = worker.start_restore(
+                        name, confirm=True, allow_host_mismatch=allow_other_host
+                    )
+                except Exception as exc:  # noqa: BLE001 — surface inline
+                    st.error(f"The restore could not be started: {exc}")
+                else:
+                    st.success(f"Restore started — job {job_id}.")
+                    st.rerun()
+
+    st.divider()
+    st.subheader("Restore from a file")
+    uploaded = st.file_uploader("Archive file", type=["gz"], key="backup-upload")
+    if uploaded is not None and st.button(
+        "Restore the uploaded archive", key="backup-restore-upload"
+    ):
+        try:
+            name = worker.save_uploaded_archive(
+                uploaded.getvalue(), uploaded.name or "uploaded.tar.gz"
+            )
+            job_id = worker.start_restore(name, confirm=True)
+        except Exception as exc:  # noqa: BLE001 — surface inline
+            st.error(f"The restore could not be started: {exc}")
+        else:
+            st.success(f"Restore started — job {job_id}.")
+            st.rerun()
+
+
+def _archive_bytes(worker: Any, name: str) -> bytes:
+    try:
+        return worker.backup_archive_path(name).read_bytes()
+    except (OSError, ValueError):
+        return b""
+
+
+def render_backup_panel(worker: Any) -> None:
+    """Render the whole Backup section."""
+    with st.container(border=True):
+        st.header("Backup")
+        st.caption(
+            "One archive per run holds the node's service data, configuration "
+            "and state. Every service is stopped while it is built. The "
+            "archives hold secrets — a downloaded archive is a credential."
+        )
+        _render_status(worker)
+        _render_progress(worker)
+        st.divider()
+        _render_settings(worker)
+        st.divider()
+        _render_actions(worker)
+
+
+__all__ = ["DEFAULT_EXCLUDE_GLOBS", "render_backup_panel"]

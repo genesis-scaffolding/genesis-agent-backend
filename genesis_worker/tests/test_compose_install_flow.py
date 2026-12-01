@@ -361,7 +361,10 @@ def test_start_after_a_clean_install_uses_the_pulled_images(
 
     result = svc.start()
     assert result.ok, result.message
-    assert calls == ["pull", "up"]
+    # The images are already present (the install pulled them), so the
+    # start skips the explicit pull — ``docker compose up -d`` pulls
+    # only what is missing (ADR-050).
+    assert calls == ["up"]
 
     compose_file = worker.settings.paths.state_dir / "paperless" / "compose" / "docker-compose.yml"
     body = compose_file.read_text()

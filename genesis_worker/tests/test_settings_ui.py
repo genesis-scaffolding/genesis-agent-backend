@@ -126,6 +126,31 @@ def test_each_path_knob_renders_in_effective_table(
     assert any(s.override_key == env_key for s in snapshots), f"snapshot missing env key {env_key}"
 
 
+# --- the Backup section (ADR-050) --------------------------------------------
+
+
+def test_the_settings_page_carries_the_backup_section(tmp_path: Path) -> None:
+    """The Backup section is part of the Settings page, not a nav entry."""
+    worker = _make_worker(tmp_path)
+    at = AppTest.from_file(str(_SETTINGS_PAGE), default_timeout=30)
+    at.session_state["worker"] = worker
+    at.run()
+    assert not at.exception, f"page crashed: {at.exception}"
+    headers = [str(h.value) for h in at.header]
+    assert "Backup" in headers
+
+
+def test_the_backup_knobs_ride_the_override_layer(tmp_path: Path) -> None:
+    """The scalars are ordinary override knobs — the editor covers them."""
+    worker = _make_worker(tmp_path)
+    snapshots = worker.snapshot_settings()
+    by_key = {s.override_key: s for s in snapshots}
+    assert by_key["GENESIS_BACKUP__KEEP"].value == 7
+    assert by_key["GENESIS_BACKUP__RESTART_BATCH"].value == 2
+    assert by_key["GENESIS_BACKUP__STOP_TIMEOUT_S"].value == 30
+    assert by_key["GENESIS_PATHS__BACKUP_PATH"].value == tmp_path / "data" / "backups"
+
+
 # --- extra overrides (the sorted-dict unpacking regression) -----------------
 
 
