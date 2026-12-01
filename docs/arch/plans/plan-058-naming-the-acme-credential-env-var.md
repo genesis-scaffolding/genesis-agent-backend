@@ -209,7 +209,7 @@ surface and gets the field for free from the spec.
 The Ingress page pushes its settings to the worker in the config body's
 `options` section (`shared_utilities/ingress/shared_utility.py::_compose_options`,
 lines 207-213); the worker applies them through its own options machinery
-(`facade.py::_apply_orchestrator_options`, ADR-042) and rebuilds the service.
+(`facade.py::_apply_orchestrator_options`, ADR-046) and rebuilds the service.
 
 ---
 
@@ -396,7 +396,7 @@ very failure this task fixes).
 **Not touched (repo A):** `utils/services/spec.py` (the option DSL already has
 `string` + `ui_help`), `utils/services/loader.py` (no new placeholder — §2.3),
 `utils/ports/markers.py` (`assert_no_markers` stays `$auto_port.`-only),
-`facade.py` (the ADR-042 options path already carries any option the spec
+`facade.py` (the ADR-046 options path already carries any option the spec
 declares), `utils/services/configure_panel.py` (the panel is generated).
 
 **New tests (A3)**
@@ -416,7 +416,7 @@ declares), `utils/services/configure_panel.py` (the panel is generated).
 5. `test_a_malformed_credential_env_variable_refuses_the_render` — with
    `{"dns_credential_env": "GODADDY TOKEN"}` the render raises.
 6. `test_orchestrator_options_name_the_credential_env_variable` — the
-   ADR-042 path: `_apply_orchestrator_options("traefik", {"routes": {},
+   ADR-046 path: `_apply_orchestrator_options("traefik", {"routes": {},
    "options": {"dns_credential_env": "DO_AUTH_TOKEN", "dns_api_token": "t"}})`
    → the rendered file carries `DO_AUTH_TOKEN: "t"`.
 7. `test_the_rendered_compose_file_is_not_world_readable` (existing) — still
@@ -486,9 +486,18 @@ def render(options):
                                   options=options, port_allocator=alloc))
         return svc._render_compose_file(ports=svc.port_binder().resolver()).read_text()
 
-assert 'GODADDYV3_PERSONAL_ACCESS_TOKEN: "the-token"' in render({"dns_api_token": "the-token"})
+def environment(text):
+    """The rendered compose file's environment, as the container sees it.
+
+    The template's key is a quoted placeholder, so the rendered key
+    carries its quotes — the parsed mapping is what the container gets.
+    """
+    document = yaml.safe_load(text)
+    return dict(document["services"]["traefik"]["environment"])
+
+assert environment(render({"dns_api_token": "the-token"}))["GODADDYV3_PERSONAL_ACCESS_TOKEN"] == "the-token"
 out = render({"dns_credential_env": "CLOUDFLARE_DNS_API_TOKEN", "dns_api_token": "t"})
-assert 'CLOUDFLARE_DNS_API_TOKEN: "t"' in out and "GODADDYV3_" not in out
+assert environment(out)["CLOUDFLARE_DNS_API_TOKEN"] == "t" and "GODADDYV3_" not in out
 try:
     render({"dns_credential_env": "", "dns_api_token": "t"})
 except ValueError as exc:
@@ -500,7 +509,8 @@ PY
 ```
 
 Expected: the two asserts pass and the empty name is refused with the
-message of §4.3.
+message of §4.3. (The asserts read the parsed environment, because the
+rendered key is quoted — §2.3 and §10.2.)
 
 ### Repo B — the toolkit's gate (`make test` = pytest + pyright + ruff check)
 
@@ -528,11 +538,17 @@ baseline on the fresh worktree).
    DNS provider → `cloudflare`, save, **Refresh** the proxy.
 2. On the proxy node: the rendered compose file
    (`<state_dir>/compose/docker-compose.yml`) carries
-   `CLOUDFLARE_DNS_API_TOKEN: "…"` and no `GODADDYV3_…`; the file is still
+   `"CLOUDFLARE_DNS_API_TOKEN": "…"` and no `GODADDYV3_…`; the file is still
    `0600`.
 3. The proxy's log shows the ACME resolver using the cloudflare provider.
-4. Clear the field → **Refresh** → the start is refused with the message of
-   §4.3, and no compose file is written.
+4. Clear the *ACME credential env var* field in the **worker's own Configure
+   panel** (Service Catalog → Traefik → *Configure* → group **TLS**) and
+   restart the proxy → the start is refused with the message of §4.3, and no
+   compose file is written. The Ingress page cannot reach that refusal: an
+   empty option value is dropped by the toolkit's `_compose_options` (§4.4),
+   so the worker keeps its last value — the empty-name refusal is the
+   worker's, and it is reachable from the worker's Configure panel (or from
+   the service's override file).
 
 > The rendered file carries the variable name **quoted**
 > (`"CLOUDFLARE_DNS_API_TOKEN": "…"`), because the template's key is a
@@ -552,9 +568,10 @@ adr-054-enabled-set-convergence.md, adr-056-declarative-host-and-base-domain-pla
 only on `origin/se/t-2z2wtc-traefik-env` (PR #27, still open). So 055 is
 *technically* free on main, but it is claimed by an open PR.
 
-**Recommendation: ADR-057** (`docs/arch/adr-058-naming-the-acme-credential-env-var.md`)
-— strictly after main's highest (056), no collision with the open PR, and no
-reuse of a number a reader may still associate with the discarded concept.
+**Recommendation: ADR-058** (`docs/arch/adr-058-naming-the-acme-credential-env-var.md`)
+— strictly after main's highest (057, the per-service option overrides), no
+collision with the open PR, and no reuse of a number a reader may still
+associate with the discarded concept.
 If Gen prefers to restore the sequence (052, 053, 054, **055**, 056), then
 055 is available **only after PR #27 is closed** — decision **D8**.
 
@@ -665,8 +682,10 @@ branch name (`se/t-2z2wtc-acme-env-var`), leaving PR #27 and its diff
 untouched as the historical record. *Recommendation: close #27 and reuse the
 branch (the coordinator's directive was to reset this branch).*
 
-**D8 — the ADR number.** Proposed: **057** (main's highest is 056; 055 is
-absent from main but claimed by the open PR #27). *Recommendation: 057.
+**D8 — the ADR number.** Proposed: **058** (at plan time main's highest was
+056 and 057 was the recommendation; 057 has since landed on main as the
+per-service option overrides, so the number moved up. 055 is still absent
+from main but claimed by the open PR #27). *Recommendation: 058.
 055 becomes available if #27 is closed and Gen prefers the sequence to be
 gapless.*
 
