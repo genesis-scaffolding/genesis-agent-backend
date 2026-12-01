@@ -53,6 +53,7 @@ def test_registry_all_returns_every_service() -> None:
         "comfyui",
         "cptr",
         "crawl4ai",
+        "dashboard",
         "freshrss",
         "genesis-productivity",
         "genesis-agent-context",

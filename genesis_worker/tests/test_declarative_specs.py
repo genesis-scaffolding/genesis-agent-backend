@@ -83,6 +83,7 @@ _BUILT_IN_SPECS = (
     "actualbudget.yaml",
     "bifrost.yaml",
     "crawl4ai.yaml",
+    "dashboard.yaml",
     "freshrss.yaml",
     "immich.yaml",
     "kavita.yaml",
@@ -617,6 +618,51 @@ def test_ntfy_options_have_configure_panel(tmp_path: Path) -> None:
     assert "configure" in svc.ui_panels
 
 
+# --- dashboard-specific ----------------------------------------------------
+
+
+def test_dashboard_identity(tmp_path: Path) -> None:
+    """The dashboard's identity / category / canonical name match the spec."""
+    svc = _load_spec("dashboard.yaml", tmp_path)
+    assert svc.name == "dashboard"
+    assert svc.display_name == "Cluster Dashboard"
+    assert svc.category == ServiceCategory.UTILITY
+    # The cluster-wide, node-independent label (ADR-051).
+    assert svc.canonical_name() == "dashboard"
+
+
+def test_dashboard_image_and_ports(tmp_path: Path) -> None:
+    """The pinned image and the published port match the verified tag."""
+    svc = _load_spec("dashboard.yaml", tmp_path)
+    assert svc.image_ref == "ghcr.io/gethomepage/homepage:v2.8.0"
+    # Host 8093 -> the image's own container port 3000.
+    assert svc.config.listen_port == 8093
+    assert svc.config.internal_port == 3000
+    assert svc.listen_address == "0.0.0.0:8093"
+    # The image's own healthcheck endpoint.
+    assert svc.config.health_probe_path == "/api/healthcheck"
+    # The host allow-list is mandatory — the image rejects other hosts.
+    assert svc.config.extra_env["HOMEPAGE_ALLOWED_HOSTS"] == "*"
+
+
+def test_dashboard_mounts_the_config_dir_and_materialises_the_body(tmp_path: Path) -> None:
+    """The config dir is the image's config dir; the hook writes services.yaml."""
+    ctx = service_ctx(tmp_path, name="dashboard")
+    svc = load_service_spec(_DECLARATIVE_DIR / "dashboard.yaml", ctx=ctx)
+    assert isinstance(svc, DockerService)
+    # The image reads $CONF_DIR = /app/config.
+    assert svc.config.extra_volumes["/app/config"] == str(ctx.config_dir)
+    hooks = [
+        h for h in svc.config.pre_start_hooks if h["kind"] == "materialize_orchestrator_config"
+    ]
+    assert len(hooks) == 1
+    # The key selects the body's slice the image reads; a body without it
+    # fails the start loudly instead of serving a stale file (ADR-038).
+    assert hooks[0]["key"] == "services"
+    assert hooks[0]["format"] == "yaml"
+    assert hooks[0]["target"] == str(ctx.config_dir / "services.yaml")
+
+
 # --- prometheus-specific ---------------------------------------------------
 
 
@@ -1121,6 +1167,10 @@ def test_service_registry_discovers_declarative_specs(tmp_path: Path) -> None:
     assert freshrss.name == "freshrss"
     assert isinstance(ntfy, DockerService)
     assert isinstance(freshrss, DockerService)
+    # The cluster dashboard rides the same discovery path.
+    dashboard = registry.get("dashboard")
+    assert dashboard.name == "dashboard"
+    assert isinstance(dashboard, DockerService)
 
 
 def test_no_python_crawl4ai_or_sillytavern_modules() -> None:
