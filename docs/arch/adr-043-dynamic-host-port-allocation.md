@@ -533,6 +533,12 @@ the YAML default — the marker — survives. The alternative (own task) was
 rejected: shipping the "assign automatically" control on top of a known wipe
 ships the bug into a new feature.
 
+> **Partially superseded by [ADR-057](adr-057-per-service-option-overrides.md).**
+> The panel's own options no longer live in the flat file at all: they live in
+> the service's own override file, and the flat file keeps the instance-wide
+> keys. The scoped read-modify-write survives — the flat file's per-service
+> keys are deleted on Apply, and everything else in it is preserved.
+
 ### 12. The configure panel
 
 A `port` option whose current value is a marker must not render as a
@@ -541,6 +547,12 @@ non-int value). The panel renders the effective port as a read-only line plus an
 "assign automatically" checkbox; while the checkbox is ticked, Apply writes
 nothing for that option, so the YAML default (the marker) survives. Unticking it
 and applying pins an ordinary fixed port.
+
+> **Partially superseded by [ADR-057](adr-057-per-service-option-overrides.md).**
+> The checkbox is now chosen by the *spec* (the YAML declares an auto-port),
+> not by the current value, so a pinned port renders it unticked — the port
+> can be handed back to the framework. The pinned value itself now lives in
+> the service's own override file.
 
 This phase depends on the §11 decision — resolved: the wipe is fixed here.
 

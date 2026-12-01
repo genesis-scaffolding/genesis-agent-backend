@@ -26,6 +26,12 @@ That system covers the things the YAML author pre-declares as typed options (cra
 - **Backward compat.** bifrost, crawl4ai, sillytavern already ship with `options:` blocks that flow through `user-overrides.env`. The new mechanism must not break that path.
 - **The `$variable` substitution has an explicit allow-list** (ADR-035 table). Lifting the carve-out for `listen_port` / `listen_host` / `internal_port` is the right move but needs to be a deliberate decision, not a side effect.
 - **Persistence format.** The flat `user-overrides.env` can't represent nested dicts (env vars, mount pairs). A per-service JSON sidecar is the natural fit for map types. Putting scalars in the sidecar too would be cleaner but breaks the Settings page's flat-key UI.
+  > **Partially superseded by [ADR-057](adr-057-per-service-option-overrides.md).**
+  > The sidecar now carries **every** option of the service — scalars and maps
+  > alike — and the flat file is for instance-wide settings only. The
+  > Settings page's flat-key UI keeps working for the framework knobs; a
+  > per-service key set there is shadowed once the Configure panel has written
+  > the same option to the service's own file.
 - **Restart semantics.** Editing `listen_port` and applying it does not change the running container's bind address. The user needs to restart to apply. We can't silently restart on every save — that would surprise the user with restarts they didn't ask for.
 
 ### Decisions the user already settled
@@ -38,6 +44,10 @@ The conversation before this ADR settled five open questions. Recording them her
    > is gone. The mechanism (second-pass option resolution) is unchanged.
 2. **`ui_group` strings**: free-form section names ("Network", "Storage", "Security", "Advanced"). Friendlier for YAML authors; the form renders the heading as-is.
 3. **Scalar persistence location**: scalars stay in `user-overrides.env` for backward compatibility with bifrost/crawl4ai/sillytavern. Map types (`env_map`, `mount_map`) live in a per-service JSON sidecar.
+   > **Superseded by [ADR-057](adr-057-per-service-option-overrides.md).**
+   > Scalars live in the per-service JSON sidecar too — the file is the
+   > service's own override file. The flat file keeps the instance-wide keys
+   > and stays a **read** path for the legacy `GENESIS_SERVICES__*` keys.
 4. **Apply-and-restart atomicity**: on failure, the new config persists and the service stays stopped. No rollback. The user explicitly asked for the change; they own the failure.
 5. **`$options.X` substitution scope**: all four of `listen_port`, `listen_host`, `internal_port`, `public_host`.
 
@@ -99,6 +109,9 @@ For volumes: same rule. User additions in `extra_mounts` merge into `resolved["v
 ### 6. Per-service override JSON sidecar
 
 `<config_dir>/services/<name>.overrides.json` — one file per declarative service. Contains only the **map-typed** options (`extra_env`, `extra_mounts`, plus any future map types). Format:
+> **Partially superseded by [ADR-057](adr-057-per-service-option-overrides.md).**
+> The sidecar carries **every** option of the service, keyed by the option
+> name (`tz`, `listen_port`, `extra_env`, …) — not only the map-typed ones.
 
 ```json
 {
@@ -186,6 +199,10 @@ bifrost, crawl4ai, sillytavern are **unchanged** — they don't need `extra_env`
 **Negative**
 
 - **Two persistence files per service.** Scalars in `user-overrides.env`, maps in `<config_dir>/services/<name>.overrides.json`. The Settings page's flat-key UI doesn't know about the sidecar, so a user who edits scalars through "Extra overrides" and maps through the configure panel sees two files for one service. We document this clearly in the tutorial.
+  > **Resolved by [ADR-057](adr-057-per-service-option-overrides.md).** One
+  > file per service: the Configure panel writes every option to
+  > `<config_dir>/services/<name>.overrides.json`, and the flat
+  > `user-overrides.env` is for instance-wide settings.
 - **User wins on key collisions** between YAML-declared env vars and `extra_env`. A user who adds `PHOTOPRISM_UPLOAD_NSFW: "false"` to `extra_env` while the typed knob `upload_nsfw: true` also exists gets the long-tail value. This is a documented behaviour but a source of surprise; we mitigate by putting `extra_env` under a clearly-labeled "Advanced" group.
 - **The `configure` form lives in a modal dialog**, not inline on the status page. The status page stays focused on operational info; the form only appears when the operator asks for it via the `Configure` button. The trade-off: the form is no longer visible at all times, so after `Apply` (which doesn't restart) the operator has to either reopen the dialog or use the status page's start/stop controls to apply the new config. The "stale running config" banner from the inline-prototype is no longer needed.
 - **`$options.X` substitution for `listen_host` / `internal_port` / `public_host`** widens the placeholder system. The substitution machinery is generic and type-preserving, so the widening is safe — but anyone who reads the docs and assumes "no `$options` in container fields" (per ADR-035) will be wrong. We update the docs in the same change.

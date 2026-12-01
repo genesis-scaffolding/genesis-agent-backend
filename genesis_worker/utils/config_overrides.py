@@ -2,20 +2,20 @@
 
 The flat file at ``<config_dir>/user-overrides.env`` is the framework
 knob override layer (ADR-034); it carries ``KEY=VALUE`` pairs and
-lives at the top of the Settings precedence chain.
+lives at the top of the Settings precedence chain. It is instance-wide:
+paths, sources — and, as a legacy read path, the per-service
+``GENESIS_SERVICES__*`` keys.
 
 The per-service JSON sidecar at
-``<config_dir>/services/<name>.overrides.json`` carries structured
-overrides for declarative services — specifically the map-typed
-``extra_env`` and ``extra_mounts`` options that don't fit the flat
-dotenv shape (ADR-036). The sidecar is JSON because map types
+``<config_dir>/services/<name>.overrides.json`` is the service's own
+override file (ADR-057): it carries **every** option of that service —
+scalars and maps alike, keyed by the option name (``tz``,
+``listen_port``, ``extra_env``, …). It is JSON because map types
 (nested dicts) can't be represented as ``KEY=VALUE`` without
 escaping.
 
-Both files coexist: scalars flow through ``user-overrides.env`` for
-backward compatibility with the existing Settings page; maps flow
-through the sidecar. ``Settings.options_for("services", name)``
-merges both sources.
+Both files coexist: the sidecar wins on key collisions, and
+``Settings.options_for("services", name)`` merges both sources.
 """
 
 from __future__ import annotations
