@@ -42,6 +42,52 @@ from .env_file import write_env_file
 
 _IMAGE_RE = re.compile(r"^\s*image:\s*['\"]?([^'\"\s]+)['\"]?", re.MULTILINE)
 
+# The name of a container's environment variable. Docker accepts a wider
+# set, but every credential variable a client reads is upper-case, and a
+# lower-case name is a silent failure: the client never looks for it.
+_ENV_VAR_NAME_PATTERN = r"[A-Z_][A-Z0-9_]*"
+_ENV_VAR_NAME_RE = re.compile(rf"^{_ENV_VAR_NAME_PATTERN}$")
+
+
+def _assert_env_var_names(body: str, where: str) -> None:
+    """Raise when a rendered environment variable has an invalid name.
+
+    A compose template may name a variable through a ``$options.X``
+    placeholder, so the name is operator input. An empty or malformed
+    name is a spec error: the container would come up without the
+    variable it needs, and the failure surfaces far from its cause.
+
+    Best effort: a body that does not parse is left alone — compose
+    reports it, and the guard must not add a failure mode.
+    """
+    try:
+        document = yaml.safe_load(body)
+    except yaml.YAMLError:
+        return
+    if not isinstance(document, dict):
+        return
+    services = document.get("services")
+    if not isinstance(services, dict):
+        return
+    for service in services.values():
+        if not isinstance(service, dict):
+            continue
+        environment = service.get("environment")
+        if not isinstance(environment, dict):
+            continue
+        for name in environment:
+            if not name:
+                raise ValueError(
+                    f"{where}: the rendered compose file declares an environment variable "
+                    "with an empty name — the option that names it is empty; set it to the "
+                    "variable name the container's client reads"
+                )
+            if _ENV_VAR_NAME_RE.match(name) is None:
+                raise ValueError(
+                    f"{where}: the rendered compose file declares the environment variable "
+                    f"{name!r} — an environment variable name must match {_ENV_VAR_NAME_PATTERN}"
+                )
+
 
 def _split_ports_entry(entry: str) -> tuple[str, int] | None:
     """(host_port, container_port) of a compose ``ports:`` entry, or ``None``.
@@ -340,9 +386,14 @@ class ComposeService(DeclarativeServiceBase[ComposeServiceConfig]):
         Mode 0600: the rendered file can carry credentials (the ingress
         proxy's DNS token, a database password), so it is not world
         readable.
+
+        A rendered environment variable with an invalid name is refused
+        before the file is written — the container would come up without
+        the variable it needs.
         """
         body = self._rendered_template(ports)
         assert_no_markers(body, f"{self.name} compose template")
+        _assert_env_var_names(body, self.name)
         self._compose_dir.mkdir(parents=True, exist_ok=True)
         path = self._compose_dir / "docker-compose.yml"
         path.write_text(body)
