@@ -19,6 +19,7 @@ from genesis_worker.api import deps
 from genesis_worker.api.app import create_app
 from genesis_worker.settings import PathsSettings, Settings
 from genesis_worker.utils.backups.job import write_job
+from genesis_worker.utils.config_overrides import backup_settings_path
 from genesis_worker.utils.models import BackupJobView
 
 
@@ -183,6 +184,19 @@ def test_the_upload_accepts_an_archive(client: TestClient, worker: GenesisWorker
     assert (worker.backup_path() / "uploaded.tar.gz").is_file()
 
 
+def test_the_upload_creates_the_archive_directory_0700(
+    client: TestClient, worker: GenesisWorker
+) -> None:
+    """The archives hold secrets — the directory is 0700 (ADR-050 §4)."""
+    r = client.post(
+        "/v1/backups/restore/upload?confirm=true",
+        files={"file": ("uploaded.tar.gz", b"not-a-real-archive", "application/gzip")},
+    )
+    assert r.status_code == 202
+    assert worker.backup_path().stat().st_mode & 0o777 == 0o700
+    assert (worker.backup_path() / "uploaded.tar.gz").stat().st_mode & 0o777 == 0o600
+
+
 def test_the_upload_refuses_without_a_confirmation(client: TestClient) -> None:
     r = client.post(
         "/v1/backups/restore/upload",
@@ -218,3 +232,20 @@ def test_the_job_endpoint_reports_the_run(client: TestClient) -> None:
 def test_an_unknown_job_is_404(client: TestClient) -> None:
     r = client.get("/v1/backups/jobs/nope")
     assert r.status_code == 404
+
+
+def test_a_corrupt_settings_file_is_a_500_with_a_detail(
+    client: TestClient, worker: GenesisWorker
+) -> None:
+    """A broken scope definition must not take the endpoint down opaquely."""
+    path = backup_settings_path(worker.settings.paths.config_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("[1, 2, 3]")
+
+    r = client.get("/v1/backups")
+    assert r.status_code == 500
+    assert "backup settings" in r.json()["detail"]
+
+    # The archive list does not read the scope definition — it stays up.
+    r = client.get("/v1/backups/archives")
+    assert r.status_code == 200

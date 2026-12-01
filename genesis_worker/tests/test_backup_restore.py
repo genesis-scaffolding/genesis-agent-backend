@@ -59,7 +59,10 @@ def _service(tmp_path: Path, name: str = "vaultwarden") -> tuple[FakeService, Sc
 
 
 def _backup_request(
-    tmp_path: Path, entries: list[ScopeEntry], services: list[FakeService]
+    tmp_path: Path,
+    entries: list[ScopeEntry],
+    services: list[FakeService],
+    exclude_globs: tuple[str, ...] = (),
 ) -> BackupRunRequest:
     return BackupRunRequest(
         backup_dir=tmp_path / "backups",
@@ -69,6 +72,7 @@ def _backup_request(
         keep=7,
         restart_batch=2,
         stop_timeout_s=5,
+        exclude_globs=exclude_globs,
         hostname="test-host",
         worker_version="0.1.0",
     )
@@ -189,6 +193,180 @@ def test_the_host_mismatch_can_be_allowed(tmp_path: Path) -> None:
     restore = run_restore(other_host)
     assert restore.ok, restore.failures
     assert _rows(db) == ["one"]
+
+
+def test_a_restore_does_not_delete_the_excluded_installs_tree(tmp_path: Path) -> None:
+    """The reviewer's repro: the excluded ``installs/`` tree must survive.
+
+    The archive holds what it archived; what it excluded — the
+    installed binaries — was never in it, so the restore carries the
+    live tree's copy over instead of dropping it with the aside.
+    """
+    svc, entry, _db = _service(tmp_path)
+    installs = entry.source / "installs" / "demo" / "1.0.0"
+    installs.mkdir(parents=True)
+    binary = installs / "demo"
+    binary.write_bytes(b"ELF")
+    (entry.source / "config.yaml").write_text("a: 1")
+
+    report = run_backup(
+        _backup_request(tmp_path, [entry], [svc], exclude_globs=("**/installs/**",))
+    )
+    assert report.ok, report.failures
+    archive = tmp_path / "backups" / str(report.archive_name)
+
+    # The archive holds the data, not the binaries.
+    import tarfile
+
+    with tarfile.open(archive, "r:gz") as tar:
+        names = set(tar.getnames())
+    assert "data/vaultwarden/config.yaml" in names
+    assert not [n for n in names if "installs" in n]
+
+    restore = run_restore(_restore_request(tmp_path, archive, [svc]))
+
+    assert restore.ok, restore.failures
+    assert binary.is_file(), "the excluded installs tree was deleted by the restore"
+    assert binary.read_bytes() == b"ELF"
+    assert (entry.source / "config.yaml").read_text() == "a: 1"
+    # The report names what was carried over — the loss is never silent.
+    assert any("installs" in path for path in restore.carried_paths)
+
+
+def _rewrite_manifest(archive: Path, mutate) -> None:
+    """Rewrite the manifest inside an archive (used to craft a scope gap)."""
+    import io
+    import json
+    import tarfile
+
+    tmp = archive.with_name(archive.name + ".tmp")
+    with tarfile.open(archive, "r:gz") as src, tarfile.open(tmp, "w:gz") as dst:
+        for member in src.getmembers():
+            if member.name == "manifest.json":
+                handle = src.extractfile(member)
+                data = json.loads(handle.read().decode()) if handle else {}
+                raw = json.dumps(mutate(data)).encode()
+                info = tarfile.TarInfo(member.name)
+                info.size = len(raw)
+                dst.addfile(info, io.BytesIO(raw))
+                continue
+            if member.isreg():
+                handle = src.extractfile(member)
+                dst.addfile(member, io.BytesIO(handle.read() if handle else b""))
+                continue
+            dst.addfile(member)
+    tmp.replace(archive)
+
+
+def test_an_archive_entry_with_no_live_counterpart_is_reported(tmp_path: Path) -> None:
+    """The entries the archive does not cover are reported, not just logged."""
+    svc, entry, _db = _service(tmp_path)
+    report = run_backup(_backup_request(tmp_path, [entry], [svc]))
+    archive = tmp_path / "backups" / str(report.archive_name)
+
+    def add_gap(manifest: dict) -> dict:
+        manifest["scope"] = list(manifest["scope"]) + [
+            {
+                "kind": "data",
+                "label": "ghost",
+                "source": str(tmp_path / "data" / "ghost"),
+                "archive_path": "data/ghost",
+            }
+        ]
+        return manifest
+
+    _rewrite_manifest(archive, add_gap)
+
+    restore = run_restore(_restore_request(tmp_path, archive, [svc]))
+
+    assert "data/ghost" in restore.uncovered
+    assert "data/ghost" in restore.message
+
+
+def test_a_cancelled_backup_leaves_no_archive(tmp_path: Path) -> None:
+    """The cancel is honoured between the phases."""
+    svc, entry, _db = _service(tmp_path)
+    calls = {"n": 0}
+
+    def is_cancelled() -> bool:
+        calls["n"] += 1
+        return calls["n"] > 1  # cancelled after the build
+
+    report = run_backup(
+        _backup_request(tmp_path, [entry], [svc]),
+        is_cancelled=is_cancelled,
+    )
+
+    assert not report.ok
+    assert "cancelled" in report.message
+    assert list((tmp_path / "backups").glob("backup-*.tar.gz")) == []
+    # The service was stopped for the run — it must be running again.
+    assert svc.events == ["stop", "start", "ready"]
+
+
+def test_the_busy_path_leaves_the_index_alone(tmp_path: Path) -> None:
+    """A rejected run must not write the index the in-flight run owns."""
+    from genesis_worker.utils.state.backups import node_backup_lock, read_backup_state
+
+    svc, entry, _db = _service(tmp_path)
+    with node_backup_lock(tmp_path / "state", timeout_s=0.0):
+        report = run_backup(_backup_request(tmp_path, [entry], [svc]))
+
+    assert not report.ok
+    assert "index was not touched" in report.message
+    assert read_backup_state(tmp_path / "state").archives == ()
+
+
+def test_the_index_drops_the_records_of_rotated_archives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The index is pruned against what is on disk."""
+    from genesis_worker.utils.backups import runner as runner_module
+    from genesis_worker.utils.state.backups import read_backup_state
+
+    stamps = iter(
+        [
+            "2026-11-23T14-30-00",
+            "2026-11-23T14-31-00",
+            "2026-11-23T14-32-00",
+        ]
+    )
+    monkeypatch.setattr(runner_module, "_stamp", lambda: next(stamps))
+
+    svc, entry, _db = _service(tmp_path)
+    request = _backup_request(tmp_path, [entry], [svc])
+    for _ in range(3):
+        report = run_backup(request)
+        assert report.ok, report.failures
+
+    on_disk = sorted(p.name for p in (tmp_path / "backups").glob("backup-*.tar.gz"))
+    assert len(on_disk) == 3
+    records = read_backup_state(tmp_path / "state").archives
+    assert len(records) == 3
+    assert sorted(r.name for r in records) == on_disk
+
+
+def test_the_index_forgets_an_archive_that_was_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A record for an archive that is gone is dead weight."""
+    from genesis_worker.utils.backups import runner as runner_module
+    from genesis_worker.utils.state.backups import read_backup_state
+
+    stamps = iter(["2026-11-23T14-30-00", "2026-11-23T14-31-00"])
+    monkeypatch.setattr(runner_module, "_stamp", lambda: next(stamps))
+
+    svc, entry, _db = _service(tmp_path)
+    request = _backup_request(tmp_path, [entry], [svc])
+    run_backup(request)
+    first = tmp_path / "backups" / "backup-2026-11-23T14-30-00.tar.gz"
+    assert first.is_file()
+    first.unlink()
+
+    run_backup(request)
+
+    records = read_backup_state(tmp_path / "state").archives
+    assert [r.name for r in records] == ["backup-2026-11-23T14-31-00.tar.gz"]
 
 
 def test_the_restore_refuses_without_an_explicit_confirmation(tmp_path: Path) -> None:

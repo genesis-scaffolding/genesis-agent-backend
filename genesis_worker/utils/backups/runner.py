@@ -32,7 +32,14 @@ from ..state.backups import (
     read_backup_state,
     write_backup_state,
 )
-from .archive import build_archive, extract_archive, read_manifest, sha256_file, verify_archive
+from .archive import (
+    build_archive,
+    excluded_paths_under,
+    extract_archive,
+    read_manifest,
+    sha256_file,
+    verify_archive,
+)
 from .quiesce import ServiceHandle, restart_services, stop_services
 from .rotate import archive_name, rotate_archives
 from .scope import ScopeEntry
@@ -83,31 +90,47 @@ class RestoreRunRequest:
     hostname: str = ""
 
 
-def _record_run(state_dir: Path, report: BackupReport, archive: BackupArchiveRecord | None) -> None:
+def _record_run(
+    state_dir: Path,
+    report: BackupReport,
+    archive: BackupArchiveRecord | None,
+    backup_dir: Path | None = None,
+) -> None:
     """Publish the run's report and archive into the node's index.
 
     Called from inside the node's backup lock, so it writes directly —
     taking the lock again would deadlock against this process's own
     descriptor.
+
+    The index is pruned against what is on disk: a record for an
+    archive that has been rotated away is dead weight, and the YAML
+    would grow forever.
     """
     state = read_backup_state(state_dir)
     archives = list(state.archives)
     if archive is not None:
         archives = [a for a in archives if a.name != archive.name]
         archives.append(archive)
-        archives.sort(key=lambda a: a.name)
+    if backup_dir is not None:
+        archives = [a for a in archives if (backup_dir / a.name).is_file()]
+    archives.sort(key=lambda a: a.name)
     write_backup_state(
         state_dir,
         BackupState(archives=tuple(archives), last_report=report.to_dict()),
     )
 
 
-def _record_run_unlocked(
+def _record_run_best_effort(
     state_dir: Path, report: BackupReport, archive: BackupArchiveRecord | None
 ) -> None:
-    """Publish a report without the lock — best effort, never raises."""
+    """Publish a report under the lock — best effort, never raises.
+
+    Used on the failure paths, where the lock is already free: taking
+    it here keeps the index's read-modify-write exclusive.
+    """
     try:
-        _record_run(state_dir, report, archive)
+        with node_backup_lock(state_dir, timeout_s=1.0):
+            _record_run(state_dir, report, archive)
     except (OSError, BackupBusyError):
         return
 
@@ -133,18 +156,20 @@ def run_backup(
         with node_backup_lock(request.state_dir, timeout_s=0.0):
             return _run_backup_locked(request, run_id, stamp, started, log, is_cancelled, failures)
     except BackupBusyError as exc:
+        # Another run holds the node's backup lock: the index belongs to
+        # that run. Writing it here would be a read-modify-write outside
+        # the lock and could drop its archive record — so the index is
+        # left alone and the report lives in the job's own state.
         failures.append(str(exc))
         log(str(exc))
-        report = BackupReport(
+        return BackupReport(
             kind="backup",
             ok=False,
             started_at=started,
             finished_at=_now_iso(),
-            message=str(exc),
+            message=f"{exc} — the node's backup index was not touched",
             failures=tuple(failures),
         )
-        _record_run_unlocked(request.state_dir, report, None)
-        return report
     except Exception as exc:  # noqa: BLE001 — a failed run is a report, not a crash
         failures.append(f"{type(exc).__name__}: {exc}")
         log(f"backup failed: {exc}")
@@ -156,7 +181,7 @@ def run_backup(
             message=str(exc),
             failures=tuple(failures),
         )
-        _record_run_unlocked(request.state_dir, report, None)
+        _record_run_best_effort(request.state_dir, report, None)
         return report
 
 
@@ -193,7 +218,7 @@ def _run_backup_locked(
             restarted_services=restart.restarted,
             failures=tuple(failures),
         )
-        _record_run(request.state_dir, report, None)
+        _record_run(request.state_dir, report, None, request.backup_dir)
         return report
 
     if is_cancelled():
@@ -209,7 +234,7 @@ def _run_backup_locked(
             restarted_services=restart.restarted,
             failures=tuple(failures),
         )
-        _record_run(request.state_dir, report, None)
+        _record_run(request.state_dir, report, None, request.backup_dir)
         return report
 
     request.backup_dir.mkdir(parents=True, exist_ok=True)
@@ -245,7 +270,7 @@ def _run_backup_locked(
             restarted_services=restart.restarted,
             failures=tuple(failures),
         )
-        _record_run(request.state_dir, report, None)
+        _record_run(request.state_dir, report, None, request.backup_dir)
         return report
 
     os.chmod(tmp_path, 0o600)
@@ -266,7 +291,27 @@ def _run_backup_locked(
             restarted_services=restart.restarted,
             failures=tuple(failures),
         )
-        _record_run(request.state_dir, report, None)
+        _record_run(request.state_dir, report, None, request.backup_dir)
+        return report
+
+    if is_cancelled():
+        # The build itself is not interruptible; the cancel lands here,
+        # before the archive is published.
+        tmp_path.unlink(missing_ok=True)
+        log("cancelled — the archive was discarded")
+        restart = restart_services(running, batch_size=request.restart_batch)
+        failures.extend(restart.failures)
+        report = BackupReport(
+            kind="backup",
+            ok=False,
+            started_at=started,
+            finished_at=_now_iso(),
+            message="cancelled — the archive was discarded",
+            stopped_services=stop.stopped,
+            restarted_services=restart.restarted,
+            failures=tuple(failures),
+        )
+        _record_run(request.state_dir, report, None, request.backup_dir)
         return report
 
     os.replace(tmp_path, final_path)
@@ -294,7 +339,7 @@ def _run_backup_locked(
         ok=not failures,
         started_at=started,
         finished_at=_now_iso(),
-        message=f"{len(built.files)} file(s) archived in {name}",
+        message=_backup_message(len(built.files), name, entries),
         archive_name=name,
         archive_path=str(final_path),
         size_bytes=size,
@@ -304,8 +349,20 @@ def _run_backup_locked(
         restarted_services=restart.restarted,
         failures=tuple(failures),
     )
-    _record_run(request.state_dir, report, record)
+    _record_run(request.state_dir, report, record, request.backup_dir)
     return report
+
+
+def _backup_message(file_count: int, name: str, entries: Sequence[ScopeEntry]) -> str:
+    """The report's one-liner — it names the extras the archive carries."""
+    message = f"{file_count} file(s) archived in {name}"
+    extras = [e.label for e in entries if e.kind == "extra"]
+    if extras:
+        message += (
+            f"; {len(extras)} extra path(s) included ({', '.join(extras)}) — "
+            "restoring the archive replaces their content too"
+        )
+    return message
 
 
 def _within_roots(path: Path, roots: Sequence[Path]) -> bool:
@@ -338,20 +395,20 @@ def run_restore(
 
     try:
         with node_backup_lock(request.state_dir, timeout_s=0.0):
-            return _run_restore_locked(request, stamp, started, log, failures)
+            return _run_restore_locked(request, stamp, started, log, is_cancelled, failures)
     except BackupBusyError as exc:
+        # Another run holds the node's backup lock: the index belongs to
+        # that run — writing it here could drop its archive record.
         failures.append(str(exc))
         log(str(exc))
-        report = BackupReport(
+        return BackupReport(
             kind="restore",
             ok=False,
             started_at=started,
             finished_at=_now_iso(),
-            message=str(exc),
+            message=f"{exc} — the node's backup index was not touched",
             failures=tuple(failures),
         )
-        _record_run_unlocked(request.state_dir, report, None)
-        return report
     except Exception as exc:  # noqa: BLE001 — a failed restore is a report
         failures.append(f"{type(exc).__name__}: {exc}")
         log(f"restore failed: {exc}")
@@ -363,7 +420,7 @@ def run_restore(
             message=str(exc),
             failures=tuple(failures),
         )
-        _record_run_unlocked(request.state_dir, report, None)
+        _record_run_best_effort(request.state_dir, report, None)
         return report
 
 
@@ -372,12 +429,13 @@ def _run_restore_locked(
     stamp: str,
     started: str,
     log: Callable[[str], None],
+    is_cancelled: Callable[[], bool],
     failures: list[str],
 ) -> BackupReport:
     archive = request.archive
     try:
         manifest = read_manifest(archive)
-    except ValueError as exc:
+    except (TypeError, ValueError) as exc:
         failures.append(str(exc))
         return _failed_restore(request, started, str(exc), failures, log)
 
@@ -430,12 +488,36 @@ def _run_restore_locked(
             restarted_services=restart.restarted,
             failures=tuple(failures),
         )
-        _record_run(request.state_dir, report, None)
+        _record_run(request.state_dir, report, None, request.backup_dir)
         return report
+
+    if is_cancelled():
+        shutil.rmtree(scratch, ignore_errors=True)
+        log("cancelled — nothing was swapped")
+        restart = restart_services(running, batch_size=request.restart_batch)
+        failures.extend(restart.failures)
+        report = BackupReport(
+            kind="restore",
+            ok=False,
+            started_at=started,
+            finished_at=_now_iso(),
+            message="cancelled — nothing was swapped",
+            stopped_services=stop.stopped,
+            restarted_services=restart.restarted,
+            failures=tuple(failures),
+        )
+        _record_run(request.state_dir, report, None, request.backup_dir)
+        return report
+
+    # The paths the archive excluded are not in it: they are carried over
+    # from the live tree during the swap, so the installed binaries (the
+    # ``**/installs/**`` exclusion) survive the restore.
+    exclude_globs = [str(g) for g in (manifest.get("exclude_globs") or [])]
 
     asides: list[Path] = []
     swapped: list[str] = []
     uncovered: list[str] = []
+    carried: list[str] = []
     for entry in scope_entries:
         extracted = scratch / entry.archive_path
         if not extracted.exists():
@@ -453,11 +535,22 @@ def _run_restore_locked(
             shutil.move(str(extracted), str(entry.source))
         except OSError as exc:
             failures.append(f"{entry.archive_path}: {exc}")
+            # Put the live tree back — a half-swapped entry is worse than
+            # an untouched one.
+            if aside.exists() and not entry.source.exists():
+                try:
+                    os.replace(aside, entry.source)
+                    asides.remove(aside)
+                except OSError:
+                    pass
             continue
         swapped.append(entry.archive_path)
+        carried.extend(_carry_over_excluded(aside, entry.source, entry.archive_path, exclude_globs))
 
     if uncovered:
         log(f"{len(uncovered)} archive entries had no live counterpart — left alone")
+    if carried:
+        log(f"carried over {len(carried)} path(s) the archive excluded")
 
     log(f"restarting {len(running)} service(s)")
     restart = restart_services(running, batch_size=request.restart_batch)
@@ -482,6 +575,13 @@ def _run_restore_locked(
 
     ok = not failures
     message = f"restored {len(swapped)} entr(y/ies) from {archive.name}"
+    if uncovered:
+        message += (
+            f"; {len(uncovered)} archive entry/entries had no live counterpart — left alone: "
+            + ", ".join(uncovered)
+        )
+    if carried:
+        message += f"; {len(carried)} excluded path(s) carried over from the live tree"
     if not ok:
         message = "the restore finished with problems — see the failures"
     if kept:
@@ -502,8 +602,10 @@ def _run_restore_locked(
         restarted_services=restart.restarted,
         failures=tuple(failures),
         kept_copies=tuple(kept),
+        carried_paths=tuple(carried),
+        uncovered=tuple(uncovered),
     )
-    _record_run(request.state_dir, report, None)
+    _record_run(request.state_dir, report, None, request.backup_dir)
     return report
 
 
@@ -523,27 +625,47 @@ def _failed_restore(
         message=message,
         failures=tuple(failures),
     )
-    _record_run(request.state_dir, report, None)
+    _record_run(request.state_dir, report, None, request.backup_dir)
     return report
 
 
-def list_archives(state_dir: Path, backup_dir: Path) -> list[BackupArchiveRecord]:
-    """The known archives, newest first, reconciled with what is on disk."""
-    state = read_backup_state(state_dir)
-    out: list[BackupArchiveRecord] = []
-    for record in state.archives:
-        path = backup_dir / record.name
-        if not path.is_file():
+def _carry_over_excluded(
+    aside: Path,
+    live: Path,
+    archive_path: str,
+    exclude_globs: Sequence[str],
+) -> list[str]:
+    """Move the paths the archive excluded from the aside copy into the live tree.
+
+    The archive holds what it archived; what it excluded — the installed
+    binaries (``**/installs/**``), the cache, the logs — was never in
+    it, so the live tree's copy is carried over instead of being
+    dropped with the aside. Without this a restore would leave a uv
+    service with no binary at all.
+    """
+    if not exclude_globs:
+        return []
+    carried: list[str] = []
+    for rel, is_dir in excluded_paths_under(aside, archive_path, exclude_globs):
+        source = aside / rel
+        target = live / rel
+        if not source.exists() and not source.is_symlink():
             continue
-        out.append(record)
-    return sorted(out, key=lambda a: a.name, reverse=True)
+        if target.exists() or target.is_symlink():
+            continue
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(source), str(target))
+        except OSError:
+            continue
+        carried.append(f"{archive_path}/{rel}{'/' if is_dir else ''}")
+    return carried
 
 
 __all__ = [
     "RESTORE_ASIDE_SUFFIX",
     "BackupRunRequest",
     "RestoreRunRequest",
-    "list_archives",
     "run_backup",
     "run_restore",
 ]

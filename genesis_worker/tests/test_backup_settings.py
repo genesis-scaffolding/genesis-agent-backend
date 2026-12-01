@@ -142,3 +142,18 @@ def test_corrupt_sidecar_surfaces_from_the_facade(tmp_path: Path) -> None:
     path.write_text("[1, 2, 3]")
     with pytest.raises(TypeError):
         worker.backup_settings()
+
+
+def test_an_empty_archive_location_keeps_the_default(tmp_path: Path) -> None:
+    """An empty override must not coerce to ``Path(".")`` — the cwd."""
+    worker = _worker(tmp_path)
+    worker.write_user_overrides({"GENESIS_PATHS__BACKUP_PATH": ""})
+    worker.refresh_config()
+    assert worker.backup_path() == tmp_path / "data" / "backups"
+
+
+def test_the_archive_location_override_still_works(tmp_path: Path) -> None:
+    worker = _worker(tmp_path)
+    worker.write_user_overrides({"GENESIS_PATHS__BACKUP_PATH": str(tmp_path / "archives")})
+    worker.refresh_config()
+    assert worker.backup_path() == tmp_path / "archives"

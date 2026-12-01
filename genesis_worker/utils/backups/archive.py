@@ -120,6 +120,62 @@ def _matches(relative: str, patterns: Sequence[str]) -> bool:
     return False
 
 
+def _excludes_whole_dir(archive_path: str, patterns: Sequence[str]) -> bool:
+    """Whether every file under ``archive_path`` is excluded.
+
+    ``**/installs/**`` excludes everything under ``…/installs`` — so the
+    directory itself can be carried over in one move instead of file by
+    file.
+    """
+    import fnmatch
+
+    for pattern in patterns:
+        if not pattern.endswith("/**"):
+            continue
+        prefix = pattern[:-3]
+        if fnmatch.fnmatch(archive_path, prefix) or fnmatch.fnmatch(archive_path, f"{prefix}/**"):
+            return True
+    return False
+
+
+def excluded_paths_under(
+    root: Path, archive_path: str, patterns: Sequence[str]
+) -> list[tuple[str, bool]]:
+    """The paths under ``root`` that the exclude patterns kept out of the archive.
+
+    Returns ``(path relative to ``root``, is a directory)`` pairs. The
+    rule mirrors the builder's exactly: a file is excluded when its
+    *archive-relative* path matches, and a directory is excluded as a
+    whole when every file under it is.
+    """
+    out: list[tuple[str, bool]] = []
+    if not root.is_dir() or root.is_symlink():
+        return out
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(dirpath)
+        rel_dir = str(current.relative_to(root)).replace(os.sep, "/")
+        if rel_dir == ".":
+            rel_dir = ""
+        keep: list[str] = []
+        for name in sorted(dirnames):
+            rel = f"{rel_dir}/{name}".lstrip("/")
+            arc = f"{archive_path}/{rel}"
+            if _excludes_whole_dir(arc, patterns):
+                out.append((rel, True))
+                continue
+            child = current / name
+            if child.is_symlink():
+                continue  # a symlink is archived as a symlink — it is not excluded
+            keep.append(name)
+        dirnames[:] = keep
+        for name in sorted(filenames):
+            rel = f"{rel_dir}/{name}".lstrip("/")
+            arc = f"{archive_path}/{rel}"
+            if _matches(arc, patterns):
+                out.append((rel, False))
+    return out
+
+
 def _walk(root: Path, exclude_globs: Sequence[str]) -> Iterator[tuple[Path, str]]:
     """Yield ``(path, path relative to the root)`` for every file under ``root``.
 
@@ -217,6 +273,7 @@ def build_archive(
             "created_at": created_at,
             "hostname": hostname,
             "worker_version": worker_version,
+            "exclude_globs": list(exclude_globs),
             "scope": scope_payload,
             "services": per_service,
             "total_bytes": sum(f.size for f in files),
@@ -385,6 +442,7 @@ __all__ = [
     "ArchiveFile",
     "VerificationResult",
     "build_archive",
+    "excluded_paths_under",
     "extract_archive",
     "read_manifest",
     "sha256_file",

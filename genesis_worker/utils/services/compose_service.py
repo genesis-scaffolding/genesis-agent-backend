@@ -385,12 +385,12 @@ class ComposeService(DeclarativeServiceBase[ComposeServiceConfig]):
         self._write_env_file()
 
         # Render with the effective tags and the allocated ports, then pull
-        # anything missing. A full ``docker compose pull`` makes start()
-        # self-sufficient: it fetches every declared image at its rendered
-        # tag (idempotent — present images are skipped), so a fresh install
-        # never hits a half-pulled stack. The UI install axis still records
-        # version selections; this just guarantees the whole stack exists
-        # before ``up``.
+        # anything missing. When an image is absent, a full ``docker
+        # compose pull`` makes start() self-sufficient: it fetches every
+        # declared image at its rendered tag (idempotent — present images
+        # are skipped), so a fresh install never hits a half-pulled stack.
+        # The UI install axis still records version selections; this just
+        # guarantees the whole stack exists before ``up``.
         #
         # The pull is skipped when every rendered image is already present
         # locally: ``docker compose up -d`` pulls only what is missing, and

@@ -177,7 +177,14 @@ def _render_settings(worker: Any) -> None:
     overrides[_OVERRIDE_KEYS["keep"]] = str(st.session_state["backup-keep"])
     overrides[_OVERRIDE_KEYS["restart_batch"]] = str(st.session_state["backup-restart-batch"])
     overrides[_OVERRIDE_KEYS["stop_timeout_s"]] = str(st.session_state["backup-stop-timeout"])
-    overrides[_OVERRIDE_KEYS["backup_path"]] = str(st.session_state["backup-path"])
+    # An empty archive location means "the default" — writing an empty
+    # value would coerce to ``Path(".")`` and drop the archives into the
+    # worker's working directory.
+    archive_path = str(st.session_state["backup-path"]).strip()
+    if archive_path:
+        overrides[_OVERRIDE_KEYS["backup_path"]] = archive_path
+    else:
+        overrides.pop(_OVERRIDE_KEYS["backup_path"], None)
 
     sidecar = {
         "services": {
@@ -210,6 +217,7 @@ def _render_settings(worker: Any) -> None:
 
 def _render_actions(worker: Any) -> None:
     running = _running_names(worker)
+    settings = worker.backup_settings()
     scope = worker.backup_scope()
     estimate = scope_bytes(scope)
 
@@ -223,10 +231,21 @@ def _render_actions(worker: Any) -> None:
     else:
         st.info("No service is running — a backup will not interrupt anything.")
     st.caption(f"Scope: {len(scope)} entries, roughly {format_bytes(estimate)} before compression.")
+    with_vaults = st.checkbox(
+        "Include the model and media vaults in this run",
+        value=bool(settings.scope.include_vaults),
+        key="backup-run-include-vaults",
+    )
+    if with_vaults:
+        st.warning(
+            "The model and media vaults are included in this archive. They are "
+            "large, and restoring such an archive replaces the vaults' content "
+            "as well as the services'."
+        )
     confirmed = st.checkbox("I understand the services will be stopped", key="backup-confirm-run")
     if confirmed and st.button("Back up now", key="backup-start", type="primary"):
         try:
-            job_id = worker.start_backup()
+            job_id = worker.start_backup(include_vaults=with_vaults)
         except Exception as exc:  # noqa: BLE001 — surface inline
             st.error(f"The backup could not be started: {exc}")
         else:
@@ -238,6 +257,11 @@ def _render_actions(worker: Any) -> None:
     st.warning(
         "A restore replaces the node's live service data with the archive's. "
         "The replaced data is kept until the services come back up."
+    )
+    st.caption(
+        "What the archive excluded — the installed binaries, the cache, the "
+        "logs — is carried over from the live tree, so a service never loses "
+        "its binary."
     )
     archives = worker.backup_status().get("archives") or []
     for archive in archives:
@@ -303,7 +327,11 @@ def _archive_bytes(worker: Any, name: str) -> bytes:
 
 
 def render_backup_panel(worker: Any) -> None:
-    """Render the whole Backup section."""
+    """Render the whole Backup section.
+
+    A broken backup settings file must not take the Settings page with
+    it: the reads are guarded and the failure is shown inline.
+    """
     with st.container(border=True):
         st.header("Backup")
         st.caption(
@@ -311,12 +339,26 @@ def render_backup_panel(worker: Any) -> None:
             "and state. Every service is stopped while it is built. The "
             "archives hold secrets — a downloaded archive is a credential."
         )
-        _render_status(worker)
-        _render_progress(worker)
+        try:
+            _render_status(worker)
+            _render_progress(worker)
+        except (OSError, TypeError, ValueError) as exc:
+            st.error(
+                f"The backup status could not be read: {exc}. "
+                "The backup settings file is probably malformed — fix it and reload."
+            )
+            return
         st.divider()
-        _render_settings(worker)
+        try:
+            _render_settings(worker)
+        except (OSError, TypeError, ValueError) as exc:
+            st.error(f"The backup settings could not be read: {exc}")
+            return
         st.divider()
-        _render_actions(worker)
+        try:
+            _render_actions(worker)
+        except (OSError, TypeError, ValueError) as exc:
+            st.error(f"The backup actions could not be prepared: {exc}")
 
 
 __all__ = ["DEFAULT_EXCLUDE_GLOBS", "render_backup_panel"]

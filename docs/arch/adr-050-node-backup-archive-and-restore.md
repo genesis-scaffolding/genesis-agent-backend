@@ -225,8 +225,14 @@ hermetic-testable, and it records uid/gid/mode.
    live path aside to `<path>.restore-backup-<timestamp>` and move the
    extracted path into place. Entries the archive does not cover are left
    alone and reported.
-6. Restart the services in batches.
-7. On success, remove the aside copies. On a failed restart, **keep** them
+6. **Carry the excluded paths over.** The archive holds what it archived;
+   what it *excluded* — the installed binaries (`**/installs/**`), the
+   cache, the logs — was never in it, so the live tree's copy is moved
+   out of the aside into the restored tree. Without this a restore would
+   leave a uv service with no binary at all. The carried paths are named
+   in the run report.
+7. Restart the services in batches.
+8. On success, remove the aside copies. On a failed restart, **keep** them
    and report exactly where they are — a restore that breaks the node must
    not also destroy the state it was restoring over.
 
@@ -419,7 +425,7 @@ of backups kept at a time", so we rotate by count and keep the age rule out.
 - The archive carries a per-file sha256 index, which costs one extra read
   pass over the payload and makes the archive bigger for many-small-file
   services.
-- The worker's API grows six endpoints and a new write surface (a
+- The worker's API grows seven endpoints and a new write surface (a
   departure from ADR-033, scoped and Tailscale-gated, in the spirit of
   ADR-038).
 - The compose kind's `start()` used to run `docker compose pull` on every

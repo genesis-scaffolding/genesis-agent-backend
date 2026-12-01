@@ -113,9 +113,11 @@ file, rotates nothing, and is reported.
 host must match unless the mismatch is explicitly allowed) → extract beside the
 archives → record the running services → stop them → swap the scope entries the
 archive covers (the live path moves aside to
-`<path>.restore-backup-<timestamp>`, the extracted path moves in) → restart in
-batches → remove the aside copies. On a failed restart the aside copies are
-**kept** and the report names them.
+`<path>.restore-backup-<timestamp>`, the extracted path moves in) → **carry the
+excluded paths over** (what the archive excluded — the installed binaries, the
+cache, the logs — was never in it, so the live tree's copy is moved out of the
+aside into the restored tree) → restart in batches → remove the aside copies.
+On a failed restart the aside copies are **kept** and the report names them.
 
 The restore never overwrites silently: the UI asks for an explicit confirmation
 and the API requires `confirm=true`.
@@ -146,7 +148,7 @@ job, the settings form, and the actions (Back up now behind a warning that names
 the services that will be stopped, per-archive Download and Restore behind a
 serious-warning confirmation, and Restore from a file).
 
-**API** — the six endpoints of `docs/notes/node-backup-contract.md`, job-based.
+**API** — the seven endpoints of `docs/notes/node-backup-contract.md`, job-based.
 The write endpoints are a scoped departure from ADR-033's read-only posture, in
 the same spirit as ADR-038's service-control endpoints, and they inherit the
 same Tailscale-only network gate.
@@ -233,6 +235,23 @@ untouched, and the shipped specs are unchanged.
 4. **The compose `start()` skips the pull only when every rendered image is
    present locally** (decision 8). `docker compose up -d` pulls what is
    missing, so the explicit pull is redundant in that case.
+
+## 6a. Fix round 1 — what the code review changed
+
+| # | Finding | Fix |
+|---|---|---|
+| F1 | **required** — the restore silently deleted the content the archive excluded: the live `<data_dir>/<slug>` was swapped for the extracted tree, which has no `installs/`, and the aside was deleted on success — a uv service was left with no binary | the exclude globs are recorded in `manifest.json`; the restore **carries the excluded paths over** from the aside into the restored tree and names them in the report (`carried_paths`). The loss is no longer possible, and it is never silent |
+| F2 | a corrupt `backup.json` took the whole Settings page (and the API endpoint) down | the panel's reads are guarded and the failure is shown inline; `GET /v1/backups` answers 500 with the reason in `detail` |
+| F3 | clearing "Archive location" made the archives land in the process cwd (`""` → `Path(".")`) | the panel skips the key when the field is empty, and the override merge treats an empty value as "unset" for the optional paths |
+| F4 | the upload path created the archive directory 0755 | `save_uploaded_archive` chmods it 0700, like the run path |
+| F5 | "entries the archive does not cover are left alone and reported" was only logged | the entries are in the report (`uncovered`) and named in its message |
+| F6 | cancellation was a no-op in practice | the cancel is checked between the phases (before the build, after the build, before the swap). The archive build itself is not interruptible |
+| F7 | the index kept the records of rotated-away archives | the index is pruned against the on-disk set when a run is recorded |
+| F8 | the busy path wrote the index without the lock | the rejected run does not write the index at all — the in-flight run owns it. The report says so |
+| — | a vault-inclusive archive was unrestorable (the allowed roots did not include the vaults) | the restore's allowed roots include the vaults and the extra paths; the backup report names the extra paths it carried, and the UI warns that a vault-inclusive archive replaces the vaults' content too |
+| — | the compose pull-skip comment still claimed the pull always ran | the comment was corrected (the behaviour is unchanged) |
+| — | "six endpoints" in the ADR and this plan | seven — the download and the upload are endpoints of their own |
+| — | the contract did not mention the upload's symlinks | the contract's threat section now says an uploaded archive is trusted to carry symlinks |
 
 ## 7. Open items
 

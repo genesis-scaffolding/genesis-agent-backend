@@ -114,6 +114,11 @@ class BackupReport:
     # The pre-restore copies, kept when a restart failed. A restore that
     # breaks the node must not also destroy the state it restored over.
     kept_copies: tuple[str, ...] = ()
+    # The paths the archive excluded that the restore carried over from
+    # the live tree (the installed binaries, the cache, the logs).
+    carried_paths: tuple[str, ...] = ()
+    # The archive entries that had no live counterpart — left alone.
+    uncovered: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -131,6 +136,8 @@ class BackupReport:
             "restarted_services": list(self.restarted_services),
             "failures": list(self.failures),
             "kept_copies": list(self.kept_copies),
+            "carried_paths": list(self.carried_paths),
+            "uncovered": list(self.uncovered),
         }
 
     @classmethod
@@ -150,6 +157,8 @@ class BackupReport:
             restarted_services=tuple(str(s) for s in raw.get("restarted_services", []) or []),
             failures=tuple(str(s) for s in raw.get("failures", []) or []),
             kept_copies=tuple(str(s) for s in raw.get("kept_copies", []) or []),
+            carried_paths=tuple(str(s) for s in raw.get("carried_paths", []) or []),
+            uncovered=tuple(str(s) for s in raw.get("uncovered", []) or []),
         )
 
 

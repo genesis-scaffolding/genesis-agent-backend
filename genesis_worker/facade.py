@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import socket
 import threading
@@ -43,6 +44,10 @@ if TYPE_CHECKING:
 # own access path (ADR-012). Stripping them silently would make a typo
 # look like a successful write; refusing loudly is the right behaviour.
 _FORBIDDEN_OVERRIDE_PREFIXES = ("GENESIS_SECRETS__",)
+
+# The path fields that may be unset (an empty override value means
+# "fall back to the default").
+_OPTIONAL_PATH_FIELDS = ("vault_path", "media_vault_path", "backup_path")
 
 
 _TERMINAL_KINDS = frozenset({"complete", "failed", "cancelled"})
@@ -910,9 +915,16 @@ class GenesisWorker:
         paths = self._settings.paths
         # The roots the archive's recorded source paths must sit under.
         # The operator's extra paths are part of the scope, so they are
-        # allowed too.
+        # allowed too — and the vaults, because a vault-inclusive
+        # archive must be restorable (the opt-in is per invocation: an
+        # archive may carry the vaults even when the standing setting
+        # says otherwise).
         allowed_roots = [paths.data_dir, paths.config_dir, paths.state_dir]
-        allowed_roots.extend(entry.source for entry in self.backup_scope() if entry.kind == "extra")
+        allowed_roots.extend(
+            entry.source
+            for entry in self.backup_scope(include_vaults=True)
+            if entry.kind == "extra"
+        )
 
         def work(context: JobContext) -> Any:
             request = RestoreRunRequest(
@@ -951,6 +963,12 @@ class GenesisWorker:
         """
         backup_dir = self.backup_path()
         backup_dir.mkdir(parents=True, exist_ok=True)
+        # The directory holds secrets-bearing archives — 0700, like the
+        # run path's (ADR-050 §4).
+        try:
+            os.chmod(backup_dir, 0o700)
+        except OSError:
+            pass
         name = Path(filename or "uploaded.tar.gz").name.replace("/", "_")
         if not name.endswith(".tar.gz"):
             name += ".tar.gz"
@@ -1036,8 +1054,17 @@ def _merge_paths_with_overrides(paths: PathsSettings) -> PathsSettings:
         "GENESIS_PATHS__LOG_DIR": "log_dir",
     }
     for env_key, field_name in mapping.items():
-        if env_key in overrides:
-            fields[field_name] = overrides[env_key]
+        if env_key not in overrides:
+            continue
+        value = overrides[env_key].strip()
+        # An empty value is "unset", not "the current directory":
+        # pydantic coerces "" to ``Path(".")``. The optional paths take
+        # it as unset; the required ones keep their current value.
+        if not value:
+            if field_name in _OPTIONAL_PATH_FIELDS:
+                fields[field_name] = None
+            continue
+        fields[field_name] = value
     return _PS(**fields)
 
 

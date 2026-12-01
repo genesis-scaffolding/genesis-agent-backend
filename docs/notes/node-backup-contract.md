@@ -147,11 +147,18 @@ Restore a stored archive.
   stops the running services, and swaps the scope entries the archive
   covers: the live path moves aside to
   `<path>.restore-backup-<timestamp>` and the extracted path moves in.
+- **The paths the archive excluded are carried over.** What the archive
+  did not hold — the installed binaries (`**/installs/**`), the cache,
+  the logs — was never in it, so the live tree's copy is moved out of
+  the aside into the restored tree. A restore therefore never leaves a
+  service without its binary. The carried paths are named in the
+  report's `carried_paths`.
 - The pre-restore copies are removed when the services come back up. If
   a restart fails, they are **kept** and the report names them — a
   restore that breaks the node must not also destroy the state it was
   restoring over.
-- Entries the archive does not cover are left alone and reported.
+- Entries the archive does not cover are left alone and reported (the
+  report's `uncovered`).
 
 ### `POST /v1/backups/restore/upload`
 
@@ -196,9 +203,27 @@ One job's state, progress log and report.
     going. It carries `kind`, `ok`, `started_at`, `finished_at`,
     `message`, `archive_name`, `archive_path`, `size_bytes`,
     `file_count`, `verified`, `stopped_services`, `restarted_services`,
-    `failures` and `kept_copies`.
+    `failures`, `kept_copies`, `carried_paths` and `uncovered`.
 - **Response 4xx**:
   - `404` — no job with that id.
+
+## Threat model
+
+The API is behind the same network gate as the rest of the worker's
+surface (ADR-033): no application-level auth, Tailscale is the gate.
+
+- **The archives hold secrets** — the vaultwarden admin token, the
+  paperless database password. The backup directory is `0700`, every
+  archive is `0600`, and a downloaded archive is a credential.
+- **An uploaded archive is trusted to carry symlinks.** The extraction
+  validates every member path (nothing may escape the scratch
+  directory), but a crafted upload can plant a symlink inside the live
+  tree. Within the Tailscale-only threat model this is accepted — the
+  same person who can upload an archive can already write the worker's
+  state — but it is worth knowing before the endpoint is exposed
+  further.
+- **A restore replaces live data.** It requires an explicit
+  `confirm=true`, and the pre-restore copies survive a failed restart.
 
 ## Error body shape
 

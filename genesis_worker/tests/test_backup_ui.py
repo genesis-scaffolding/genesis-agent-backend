@@ -6,6 +6,7 @@ Rendered through Streamlit's ``AppTest`` against the real Settings page
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,8 @@ from streamlit.testing.v1 import AppTest
 
 from genesis_worker import GenesisWorker
 from genesis_worker.settings import PathsSettings, Settings
+from genesis_worker.utils.backups.job import write_job
+from genesis_worker.utils.models import BackupJobView
 
 _SETTINGS_PAGE = Path(__file__).parent.parent / "ui" / "settings.py"
 
@@ -117,10 +120,6 @@ def test_the_backup_needs_a_confirmation_before_it_starts(tmp_path: Path) -> Non
 
 
 def test_an_in_flight_job_shows_the_progress_block(tmp_path: Path) -> None:
-    import os
-
-    from genesis_worker.utils.backups.job import write_job
-    from genesis_worker.utils.models import BackupJobView
 
     worker = _worker(tmp_path)
     write_job(
@@ -139,3 +138,38 @@ def test_an_in_flight_job_shows_the_progress_block(tmp_path: Path) -> None:
     at = _render(worker)
     body = " ".join(str(m.value) for m in at.markdown)
     assert "in progress" in body
+
+
+def test_a_corrupt_settings_file_does_not_take_the_page_down(tmp_path: Path) -> None:
+    """A broken scope definition must not break the Settings page."""
+    from genesis_worker.utils.config_overrides import backup_settings_path
+
+    worker = _worker(tmp_path)
+    path = backup_settings_path(tmp_path / "config")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("[1, 2, 3]")
+
+    at = _render(worker)
+    assert not at.exception, f"page crashed: {at.exception}"
+    errors = " ".join(str(e.value) for e in at.error)
+    assert "backup settings" in errors
+    # The rest of the page is still there.
+    assert "Effective settings" in " ".join(str(h.value) for h in at.header)
+
+
+def test_the_archive_location_can_be_cleared(tmp_path: Path) -> None:
+    """An empty location must not coerce to the worker's working directory."""
+    from genesis_worker.utils.config_overrides import backup_settings_path
+
+    worker = _worker(tmp_path)
+    path = backup_settings_path(tmp_path / "config")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{}")
+
+    at = _render(worker)
+    location = at.text_input(key="backup-path")
+    assert location is not None
+    location.set_value("")
+    at.run()
+
+    assert worker.backup_path() == tmp_path / "data" / "backups"

@@ -52,8 +52,18 @@ def _archives(worker: GenesisWorker) -> list[BackupArchiveSchema]:
 
 @router.get("/backups", response_model=BackupStatusSchema)
 def backup_status(worker: WorkerDep) -> BackupStatusSchema:
-    """The settings, the archives, the last report and the in-flight job."""
-    status = worker.backup_status()
+    """The settings, the archives, the last report and the in-flight job.
+
+    Errors:
+        500 — the node's backup settings file is malformed.
+    """
+    try:
+        status = worker.backup_status()
+    except (OSError, TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"the node's backup settings could not be read: {exc}",
+        ) from exc
     job = status.get("job")
     return BackupStatusSchema(
         settings=status["settings"],
@@ -65,8 +75,18 @@ def backup_status(worker: WorkerDep) -> BackupStatusSchema:
 
 @router.get("/backups/archives", response_model=list[BackupArchiveSchema])
 def list_archives(worker: WorkerDep) -> list[BackupArchiveSchema]:
-    """The stored archives, newest first."""
-    return _archives(worker)
+    """The stored archives, newest first.
+
+    Errors:
+        500 — the node's backup settings file is malformed.
+    """
+    try:
+        return _archives(worker)
+    except (OSError, TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"the node's backup settings could not be read: {exc}",
+        ) from exc
 
 
 @router.get("/backups/archives/{name}/download")
