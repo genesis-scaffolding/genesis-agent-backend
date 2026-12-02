@@ -511,6 +511,7 @@ and the container's own port bindings. The HTTP API is unchanged.
 | `container.listen_host`, `listen_port`, `internal_port`, `public_host` | Yes (`$options.X` only) — user-editable since ADR-036 |
 | `container.listen_port`, `container.extra_ports[].host` | Yes — also `$auto_port.<name>` (ADR-043) |
 | `ports[].host` | Yes — `$options.X` or `$auto_port.<name>` (ADR-043, ADR-051) |
+| `compose_template` `environment:` keys | Yes — a quoted key may be an `$options.X` placeholder, so a string option can name a container variable (ADR-058) |
 
 ## Options block
 
@@ -549,6 +550,13 @@ Three new types landed in ADR-036:
 
 `optional: true` means "may be unset by the user". The Python type becomes
 `<declared> | None`, and pydantic accepts `None` for the value.
+
+A `string` option can name a container environment variable: write it as a
+quoted key of the compose template's `environment:` block
+(`"$options.dns_credential_env": "$options.dns_api_token"`). The compose
+render refuses to write a file whose environment declares a variable with an
+invalid name — an empty or malformed name would leave the container without
+the variable it needs (ADR-058).
 
 User overrides flow in via the service's own override file, which the
 registry merges into `ctx.options` before the loader runs. So:
