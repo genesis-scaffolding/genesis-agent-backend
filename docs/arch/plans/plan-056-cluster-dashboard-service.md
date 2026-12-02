@@ -2,13 +2,14 @@
 
 **Repo:** `genesis-agent-backend` (worktree
 `worktrees/t-xypn8m-cluster-dashboard/genesis-agent-backend`, branch
-`se/t-xypn8m-cluster-dashboard`, from `origin/main` @ `f4404f4`)
+`se/t-xypn8m-cluster-dashboard`, from `origin/main` @ `f4404f4`, merged
+with `origin/main` @ `763bc95` on 2026-12-02)
 **Task:** `t-xypn8m` — *add a cluster-wide dashboard service to the genesis
 infrastructure toolkit*
 **Orchestrator-side decision:**
-`genesis-infrastructure-toolkit/docs/arch/adr-025-cluster-dashboard-service.md`
-(Status: Proposed) + its plan
-`genesis-infrastructure-toolkit/docs/arch/plans/plan-025-cluster-dashboard-service.md`
+`genesis-infrastructure-toolkit/docs/arch/adr-026-cluster-dashboard-service.md`
+(Status: Accepted) + its plan
+`genesis-infrastructure-toolkit/docs/arch/plans/plan-026-cluster-dashboard-service.md`
 **Status:** implemented — this file records what landed.
 
 ---
@@ -38,7 +39,7 @@ the shipped declarative specs has an ADR of its own (the two closest
 analogues — `prometheus.yaml` and `traefik.yaml` — are orchestrator-configured
 services too, and neither has one).
 
-The cross-repo contract is already owned by the toolkit's ADR-025. This
+The cross-repo contract is already owned by the toolkit's ADR-026. This
 repo's record is therefore **this plan** plus a section in
 `docs/notes/orchestrator-service-control.md`.
 
@@ -113,10 +114,12 @@ uv run ruff format --check genesis_worker
 
 ## 7. Cross-references
 
-- `genesis-infrastructure-toolkit/docs/arch/adr-025-cluster-dashboard-service.md`
+- `genesis-infrastructure-toolkit/docs/arch/adr-026-cluster-dashboard-service.md`
   — the orchestrator-side decision (the plugin, the page, the route view as
-  the config source, the route-publication step).
-- `genesis-infrastructure-toolkit/docs/arch/plans/plan-025-cluster-dashboard-service.md`
+  the config source, the route-publication step). Renumbered from ADR-025 on
+  2026-12-02, when the traefik task (t-2z2wtc) landed its own toolkit
+  ADR-025 on `origin/master`.
+- `genesis-infrastructure-toolkit/docs/arch/plans/plan-026-cluster-dashboard-service.md`
   — the orchestrator-side file-by-file plan.
 - ADR-035 — the declarative service template (the pattern this spec follows).
 - ADR-038 — orchestrator service control (`materialize_orchestrator_config`).
