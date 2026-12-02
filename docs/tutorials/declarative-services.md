@@ -538,8 +538,9 @@ Three new types landed in ADR-036:
   marker asking the framework to allocate the port (ADR-043). Use for
   `listen_port`, `internal_port`, and any other service-controlled port.
 - **`env_map`** — `dict[str, str]`. A free-form map of additional env
-  vars. The user populates key/value pairs through the configure panel;
-  the user's map wins on collision with a YAML-declared knob in `env:`
+  vars. The user populates key/value pairs through the configure panel —
+  one `KEY=VALUE` per line in a text area (ADR-059); the user's map wins
+  on collision with a YAML-declared knob in `env:`
   (ADR-036 §5 — the user picked the long tail deliberately). The compose
   kind is the other way round: there the typed knobs live in the
   template's `environment:` block, which compose gives precedence over
@@ -1120,8 +1121,21 @@ How the user interacts with this:
    stop/start the service manually on its status page. The
    container starts with the new bind mount.
 
-The two map options (`extra_env`, `extra_mounts`) use a key/value row
-editor instead of scalar fields. Every option lands in the same file,
+The two map options (`extra_env`, `extra_mounts`) are edited as free-form
+text, one mapping per line, instead of scalar fields (ADR-059):
+
+- `extra_env` — one `KEY=VALUE` per line.
+- `extra_mounts` — one `<container path>=<host path>` per line. The
+  container path comes first, matching the direction of the map
+  everywhere else (`volumes:` in the YAML, the `dict[str, Path]` option
+  type).
+
+Blank lines and `#` comments are ignored, a line without `=` is ignored,
+whitespace around both sides is stripped, and matching quotes around the
+value are stripped. The panel shows how many entries it parsed, so a
+dropped line is visible.
+
+Every option lands in the same file,
 `<config_dir>/services/photoprism.overrides.json`. The merge order
 inside `Settings.options_for` is flat-file-first, sidecar-second, so the
 sidecar wins on key collisions (the typed knob is the discovery
