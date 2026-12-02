@@ -90,7 +90,7 @@ options:
     ui_group: Network
   roms_dir:
     type: path
-    default: "$media_vault_path/roms"
+    default: "$media_vault_path/romm/roms"
     ui_label: ROMs directory
     ui_group: Storage
 ```
@@ -331,7 +331,7 @@ options:
     ui_group: Database
   roms_dir:
     type: path
-    default: "$media_vault_path/roms"
+    default: "$media_vault_path/romm/roms"
     ui_group: Storage
 
 compose_template: |
@@ -340,13 +340,13 @@ compose_template: |
         DB_PASSWD: "$options.db_password"   # -> the user's value at load
         DB_NAME: $options.db_name            # -> "romm" (or the override)
       volumes:
-        - $options.roms_dir:/romm/library    # -> /home/<user>/media/roms:/romm/library
+        - $options.roms_dir:/romm/library/roms   # -> /home/<user>/media/romm/roms:/romm/library/roms
 ```
 
 Notes that matter when writing compose templates:
 
 - **Option defaults can be markers.** `roms_dir`'s default
-  `"$media_vault_path/roms"` is resolved before it's used as a lookup value,
+  `"$media_vault_path/romm/roms"` is resolved before it's used as a lookup value,
   so `$options.roms_dir` in the template resolves to the concrete path —
   never to another marker.
 - **The template is a string, so everything lands as a string.** A lone
@@ -510,12 +510,22 @@ images:
     repo: postgres
     default_tag: 16-alpine
 
-# The library and config directories are created by the worker (as the
-# host user) before Docker sees them; the signing key is created once and
-# never rewritten.
+# Every bind-mount target is created by the worker (as the host user)
+# before Docker sees them; the signing key is created once and never
+# rewritten.
 pre_start_hooks:
   - kind: ensure_writable_dir
     target: "$options.roms_dir"
+    uid: "$options.puid"
+    gid: "$options.pgid"
+    mode: "0o775"
+  - kind: ensure_writable_dir
+    target: "$options.assets_dir"
+    uid: "$options.puid"
+    gid: "$options.pgid"
+    mode: "0o775"
+  - kind: ensure_writable_dir
+    target: "$options.resources_dir"
     uid: "$options.puid"
     gid: "$options.pgid"
     mode: "0o775"
@@ -551,7 +561,9 @@ compose_template: |
         ROMM_FRONTEND: "1"
         ROMM_AUTH_SECRET_KEY_FILE: "/romm/secrets/auth_secret"
       volumes:
-        - $options.roms_dir:/romm/library
+        - $options.roms_dir:/romm/library/roms
+        - $options.assets_dir:/romm/assets
+        - $options.resources_dir:/romm/resources
         - $state_dir/config:/romm/config
         - $state_dir/romm_auth_secret:/romm/secrets/auth_secret:ro
       healthcheck:
@@ -590,8 +602,18 @@ options:
     ui_group: Network
   roms_dir:
     type: path
-    default: "$media_vault_path/roms"
+    default: "$media_vault_path/romm/roms"
     ui_label: ROMs directory
+    ui_group: Storage
+  assets_dir:
+    type: path
+    default: "$media_vault_path/romm/assets"
+    ui_label: Assets directory
+    ui_group: Storage
+  resources_dir:
+    type: path
+    default: "$media_vault_path/romm/resources"
+    ui_label: Resources directory
     ui_group: Storage
   db_name:
     type: string
@@ -631,18 +653,23 @@ form — the `listen_port` option the template binds is also the runtime port.
 A stack that publishes a second port declares a `ports:` block instead — see
 [Declaring several ports](#declaring-several-ports).
 
-Note the storage model: `$options.roms_dir` mounts at `/romm/library`,
-ROMM's *library* location, not its scan source. ROMM has two storage
-concepts — the library (where UI uploads and managed files live) and the
-scanned directories (an optional read-mostly source for Import). Mounting
-the media vault at the library makes the vault the single source of truth:
-uploads and scan results both land in `~/media/roms`. The earlier
-`$state_dir/library` + `$options.roms_dir:/romm/roms` split put uploads in
-XDG state and left the vault empty — confusing, and it fought the vault-as-
-source-of-truth principle.
+Note the storage model: the media vault is the single source of truth.
+`$options.roms_dir` mounts at `/romm/library/roms` — the *roms* collection
+inside ROMM's library, whose root stays `/romm/library`. ROMM has two
+storage concepts — the library (where UI uploads and managed files live)
+and the scanned directories (an optional read-mostly source for Import).
+Mounting the vault's ROM collection makes the vault the single source of
+truth: uploads and scan results both land in `~/media/romm/roms`. The
+earlier `$state_dir/library` + `$options.roms_dir:/romm/roms` split put
+uploads in XDG state and left the vault empty — confusing, and it fought
+the vault-as-source-of-truth principle. The other two vault directories
+have their own mounts — `$options.assets_dir` at `/romm/assets` (save
+states) and `$options.resources_dir` at `/romm/resources` (scrapped
+artwork) — so they survive the container; the config directory is service
+state, not media, and stays in `$state_dir/config`.
 
 Note also the permission model: the image runs as root by default, so the
-app container declares `user: "$options.puid:$options.pgid"` and the two
+app container declares `user: "$options.puid:$options.pgid"` and the
 `ensure_writable_dir` hooks create the bind-mount targets as the host user
 — without them Docker would create them as root and the library would be
 unusable by its owner.
@@ -681,7 +708,9 @@ assert "$options." not in rendered
 assert "$state_dir" not in rendered
 assert "image: rommapp/romm:latest" in rendered
 assert "image: postgres:16-alpine" in rendered
-assert "/tmp/media-vault/roms:/romm/library" in rendered  # vault is the store
+assert "/tmp/media-vault/romm/roms:/romm/library/roms" in rendered  # vault is the store
+assert "/tmp/media-vault/romm/assets:/romm/assets" in rendered  # save states
+assert "/tmp/media-vault/romm/resources:/romm/resources" in rendered  # artwork
 assert 'user: "1000:1000"' in rendered  # the host user, not root
 assert str(svc.config.env_file) in rendered  # the env file the template reads
 

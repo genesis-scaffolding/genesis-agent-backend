@@ -17,15 +17,18 @@
 #      in the template, so the framework's volume pre-creation never
 #      runs and Docker would otherwise create them as root.
 #
-# The pre-start hooks do (2). Note that ``ensure_writable_dir`` also
-# resets the directory's mode to 0755 once it could chown it — the ROMs
-# directory belongs to the operator, so a custom mode on it is not kept.
+# The pre-start hooks do (2) — one per bind-mount target: the three
+# vault directories (roms, assets, resources) and the config directory.
+# Note that ``ensure_writable_dir`` also resets the directory's mode to
+# 0755 once it could chown it — the ROMs directory belongs to the
+# operator, so a custom mode on it is not kept.
 #
 # The files ROMM already created as root stay root-owned: the framework
 # cannot chown what it does not own. One-time remediation after the
-# upgrade:
+# upgrade (the config directory is the one that bites — the container
+# cannot write /romm/config):
 #
-#   sudo chown -R "$(id -u):$(id -g)" ~/media/roms ~/.local/state/genesis-worker/romm
+#   sudo chown -R "$(id -u):$(id -g)" ~/media/romm ~/.local/state/genesis-worker/romm
 #
 # METADATA PROVIDERS — the upstream env vars
 # ------------------------------------------
@@ -85,20 +88,34 @@ images:
 # source of truth (options.listen_port), and the loader derives the
 # runtime port (health probe, web UI endpoint) from the resolved option.
 #
-# ROM storage model: $options.roms_dir (default <media vault>/roms) is
-# mounted at /romm/library — ROMM's library location. UI uploads AND
-# import scans read/write the same media-vault directory, so the vault
-# is the single source of truth for the collection. There is no
-# separate state-backed library mount.
+# ROM storage model: the media vault is the single source of truth.
+# $options.roms_dir (default <media vault>/romm/roms) is mounted at
+# /romm/library/roms — the ROM collection inside ROMM's library. The
+# library root stays /romm/library; only the roms collection comes from
+# the vault, so UI uploads AND import scans read/write the same
+# media-vault directory. $options.assets_dir (save states and other
+# persistent assets) lands at /romm/assets and $options.resources_dir
+# (scrapped artwork and metadata) at /romm/resources. The config
+# directory is service state, not media: it stays in $state_dir/config.
 
-# The library directory and ROMM's config directory are created by the
-# worker (as the host user) before Docker sees them, so they are never
-# root-owned. The JWT signing key is created once and never rewritten:
-# without it the image generates a random key on every start, which
-# invalidates every session on every restart.
+# Every bind-mount target is created by the worker (as the host user)
+# before Docker sees them, so they are never root-owned. The JWT
+# signing key is created once and never rewritten: without it the
+# image generates a random key on every start, which invalidates
+# every session on every restart.
 pre_start_hooks:
   - kind: ensure_writable_dir
     target: "$options.roms_dir"
+    uid: "$options.puid"
+    gid: "$options.pgid"
+    mode: "0o775"
+  - kind: ensure_writable_dir
+    target: "$options.assets_dir"
+    uid: "$options.puid"
+    gid: "$options.pgid"
+    mode: "0o775"
+  - kind: ensure_writable_dir
+    target: "$options.resources_dir"
     uid: "$options.puid"
     gid: "$options.pgid"
     mode: "0o775"
@@ -148,7 +165,13 @@ compose_template: |
         # created — the image reads it through its own *_FILE mechanism.
         ROMM_AUTH_SECRET_KEY_FILE: "/romm/secrets/auth_secret"
       volumes:
-        - $options.roms_dir:/romm/library
+        # The ROM collection: the vault's romm/roms is the library's
+        # roms collection (the library root stays /romm/library).
+        - $options.roms_dir:/romm/library/roms
+        # Save states and other persistent assets.
+        - $options.assets_dir:/romm/assets
+        # Scrapped artwork and metadata.
+        - $options.resources_dir:/romm/resources
         - $state_dir/config:/romm/config
         - $state_dir/romm_auth_secret:/romm/secrets/auth_secret:ro
       healthcheck:
@@ -188,9 +211,21 @@ options:
     ui_group: Network
   roms_dir:
     type: path
-    default: "$media_vault_path/roms"
+    default: "$media_vault_path/romm/roms"
     ui_label: ROMs directory
-    ui_help: Host directory for ROM files (defaults to <media vault>/roms)
+    ui_help: Host directory for ROM files (defaults to <media vault>/romm/roms)
+    ui_group: Storage
+  assets_dir:
+    type: path
+    default: "$media_vault_path/romm/assets"
+    ui_label: Assets directory
+    ui_help: "Host directory for ROMM assets — save states and other persistent assets (defaults to <media vault>/romm/assets)"
+    ui_group: Storage
+  resources_dir:
+    type: path
+    default: "$media_vault_path/romm/resources"
+    ui_label: Resources directory
+    ui_help: "Host directory for ROMM resources — scrapped artwork and metadata (defaults to <media vault>/romm/resources)"
     ui_group: Storage
   db_name:
     type: string

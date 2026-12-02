@@ -251,9 +251,10 @@ compose_template: |
         DB_NAME: $options.db_name
         ROMM_FRONTEND: "1"
       volumes:
-        - $state_dir/library:/romm/library
+        - $options.roms_dir:/romm/library/roms
+        - $options.assets_dir:/romm/assets
+        - $options.resources_dir:/romm/resources
         - $state_dir/config:/romm/config
-        - $options.roms_dir:/romm/roms
       healthcheck:
         # ROMM 5.x serves /health (not /api/health, which 404s).
         test: ["CMD", "wget", "--spider", "-q", "http://localhost:8080/health"]
@@ -282,7 +283,13 @@ options:  # app-tunable settings only — image identity is NOT here
     default: 8101
   roms_dir:
     type: path
-    default: "$media_vault_path/roms"
+    default: "$media_vault_path/romm/roms"
+  assets_dir:
+    type: path
+    default: "$media_vault_path/romm/assets"
+  resources_dir:
+    type: path
+    default: "$media_vault_path/romm/resources"
   db_name:
     type: string
     default: "romm"
