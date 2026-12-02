@@ -1,0 +1,139 @@
+# Cluster dashboard declarative service spec.
+#
+# The cluster's one-page service inventory (ghcr.io/gethomepage/homepage).
+# Every running service, every node's worker UI and the orchestrator's own
+# dashboard on one page, so nobody has to remember a hostname any more.
+#
+# The orchestrator owns the inventory: it composes it from its own route
+# view (the effective hostnames the proxy serves, operator overrides
+# included) and pushes it as the service's config body. This spec's
+# materialize_orchestrator_config hook writes that body to the file the
+# image reads before the container boots. The worker stores no routing
+# knowledge of its own and derives nothing.
+#
+# BODY CONTRACT (cross-repo, see docs/notes/orchestrator-service-control.md):
+#   {"services": <the image's group/tile list>}
+# The key is "services"; the value is the image's own group/tile schema —
+# a top-level list of groups, each group a single-key mapping to a list of
+# tiles, each tile a single-key mapping to {"href": ..., "description": ...}.
+# A body without the key fails the start loudly (the hook raises) instead
+# of serving a stale on-disk file (ADR-038).
+#
+# CANONICAL NAME (ADR-051): "dashboard" is the cluster-wide,
+# node-independent label. Declaring it asserts that the service is
+# cluster-wide and single-instance; the orchestrator grants
+# dashboard.<domain> only while exactly one live instance exists.
+#
+# TAG VERIFICATION (recorded 2026-11-30, against the v2.8.0 tag):
+#   image:   ghcr.io/gethomepage/homepage:v2.8.0 — pinned, not "latest"
+#   config:  /app/config/services.yaml — the image reads the config
+#            directory $CONF_DIR (process.cwd()/config = /app/config; the
+#            entrypoint only symlinks /config -> /app/config when
+#            /app/config is absent, so the bind mount below wins) and
+#            the file name is fixed: "services.yaml"
+#   env:     HOMEPAGE_ALLOWED_HOSTS=* — required; without it the image
+#            answers 400 to a Host header that is not allow-listed. "*"
+#            allows every host, which the tailnet-only posture of the
+#            ingress (ADR-020) makes acceptable
+#   port:    3000 — the image's own port (ENV PORT=3000, EXPOSE $PORT)
+#   health:  /api/healthcheck — the image's own healthcheck endpoint
+#   doc:     https://github.com/gethomepage/homepage/blob/v2.8.0/docs/configs/services.md
+#            (tile schema), https://github.com/gethomepage/homepage/blob/v2.8.0/docs/installation/docker.md
+#            (config dir + required env), checked 2026-11-30
+#
+# PERMISSIONS — why no ensure_writable_dir hook
+# ---------------------------------------------
+# The image only READS the config file. The hook writes it with the
+# worker's umask (0644) and creates the parent directory 0755, so the
+# container's user can read it. The image's entrypoint chowns /app/config
+# to PUID/PGID itself when they differ, so no host-side chown is needed
+# (unlike traefik, whose container WRITES to the mounted dir as root).
+
+version: 1
+kind: docker
+name: dashboard
+display_name: Cluster Dashboard
+description: One plane for the cluster's services
+category: utility
+
+# The cluster-wide canonical label this service answers to (ADR-049).
+# Declaring it asserts that the service is cluster-wide and
+# single-instance; the orchestrator grants that name only while one
+# live instance exists.
+canonical_name: dashboard
+
+capabilities:
+  can_generate_config: false
+  can_export_for_agent: false
+  can_serve_llm: false
+  can_serve_image: false
+  can_train_models: false
+  has_web_ui: true
+  can_install: true
+
+resource_estimate:
+  vram_bytes_typical: 0
+  vram_bytes_min: 0
+  cpu_cores_recommended: 1
+
+image:
+  repo: ghcr.io/gethomepage/homepage
+  tag: v2.8.0
+  install_name: dashboard
+  source_url: https://github.com/gethomepage/homepage
+
+# The image publishes ONE port (its web UI). The ``ports:`` block names
+# its role, so the orchestrator can route it like every other service
+# (ADR-051) — the primary port of a service with the canonical label
+# "dashboard" is reached at https://dashboard.<domain>.
+#
+# The container port is stated explicitly: it is the image's own 3000,
+# not the host port the operator may move.
+ports:
+  - label: ui
+    primary: true
+    host: $options.listen_port
+    container: 3000
+
+container:
+  name: dashboard
+  listen_host: 0.0.0.0
+  health_probe_path: /api/healthcheck
+  web_ui_path: /
+  restart_policy: unless-stopped
+  puid_default: true
+  pgid_default: true
+
+env:
+  TZ: "$options.tz"
+  # The image rejects a Host header that is not allow-listed. "*" allows
+  # every host — the service is only reachable over the tailnet.
+  HOMEPAGE_ALLOWED_HOSTS: "*"
+
+volumes:
+  # The config directory the image reads. The orchestrator's body is
+  # written here before the container boots.
+  /app/config: "$config_dir"
+
+pre_start_hooks:
+  # The orchestrator's body: config["services"] -> <config_dir>/services.yaml.
+  # The key must be present in the body — a missing key raises, so a stale
+  # on-disk file is never served by accident.
+  - kind: materialize_orchestrator_config
+    key: services
+    target: "$config_dir/services.yaml"
+    format: yaml
+
+options:
+  listen_port:
+    type: port
+    default: 8093
+    ui_label: Web UI port
+    ui_help: Host-side port the dashboard's web UI listens on.
+    ui_group: Network
+  tz:
+    type: string
+    default: "UTC"
+    ui_label: Timezone
+    ui_help: Container timezone (IANA tz database name).
+    ui_group: General

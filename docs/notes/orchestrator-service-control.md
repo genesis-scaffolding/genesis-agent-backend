@@ -250,6 +250,54 @@ not interpret it. The worker, on receiving this body for service `bifrost`,
 materialises it to whatever location bifrost expects (its own concern) and
 starts the bifrost container.
 
+## Example: dashboard start body
+
+The cluster dashboard (`dashboard`) is the one-plane inventory of the
+cluster's services. Its body has exactly one key — `services` — and the
+value is the dashboard image's own group/tile list: a top-level array of
+groups, each group a single-key mapping to a list of tiles, each tile a
+single-key mapping to the tile's fields (`href`, `description`):
+
+```json
+{
+  "services": [
+    {
+      "Services": [
+        {"bifrost": {"href": "https://bifrost.cluster.nk-tran.com", "description": "p3"}}
+      ]
+    },
+    {
+      "Nodes": [
+        {"p3": {"href": "https://p3.cluster.nk-tran.com", "description": "worker UI"}}
+      ]
+    },
+    {
+      "Orchestrator": [
+        {"admin": {"href": "https://admin.cluster.nk-tran.com", "description": "orchestrator"}}
+      ]
+    }
+  ]
+}
+```
+
+The `services` key is what the spec's `materialize_orchestrator_config`
+hook selects: the hook writes `config["services"]` to
+`<config_dir>/services.yaml` (YAML) — the file the dashboard image reads
+from its config directory (`/app/config` inside the container). A body
+that omits the key fails the start loudly — the hook raises, so a stale
+on-disk file is never served by accident (ADR-038).
+
+The orchestrator owns the inventory: it composes it from its own route
+view (the effective hostnames the ingress proxy serves, operator
+overrides included) and pushes it. The worker stores no routing knowledge
+and derives nothing.
+
+The shape is the dashboard image's own schema, verified against the
+pinned tag `ghcr.io/gethomepage/homepage:v2.8.0` (see
+`genesis_worker/services/_declarative/dashboard.yaml` for the recorded
+verification). The image's tile schema is documented at
+<https://github.com/gethomepage/homepage/blob/v2.8.0/docs/configs/services.md>.
+
 ## Read-side: effective installability in `GET /v1/services`
 
 `GET /v1/services` returns a summary row per service. One field was added
