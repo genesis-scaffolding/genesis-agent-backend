@@ -2210,3 +2210,60 @@ def test_genesis_agent_context_declares_its_ports_and_canonical_name(tmp_path: P
         ("api", False, 8766),
     ]
     assert svc.declared_host_ports() == (3001, 8766)
+
+
+# --- the ACME credential's variable name (ADR-058) --------------------------
+
+
+def _traefik_spec(tmp_path: Path) -> ComposeService:
+    svc = load_service_spec(
+        _DECLARATIVE_DIR / "traefik.yaml",
+        ctx=service_ctx(tmp_path, name="traefik"),
+    )
+    assert isinstance(svc, ComposeService)
+    return svc
+
+
+def test_traefik_declares_the_acme_credential_env_option(tmp_path: Path) -> None:
+    """The credential's variable name is an ordinary string option (ADR-058)."""
+    svc = _traefik_spec(tmp_path)
+    spec = svc.config.option_specs["dns_credential_env"]
+    assert spec.type == "string"
+    assert spec.default == "GODADDYV3_PERSONAL_ACCESS_TOKEN"
+    assert spec.ui_label == "ACME credential env var"
+    assert spec.ui_group == "TLS"
+    assert svc.options.dns_credential_env == "GODADDYV3_PERSONAL_ACCESS_TOKEN"  # type: ignore[attr-defined]
+
+
+def test_the_credential_env_hint_lists_the_names_lego_reads(tmp_path: Path) -> None:
+    """The hint carries the verified names — not the ones the brief guessed.
+
+    Lego reads ``CLOUDFLARE_DNS_API_TOKEN``; there is no
+    ``CLOUDFLARE_API_TOKEN``. A hint with the wrong names would
+    reproduce the very failure this option fixes.
+    """
+    help_text = _traefik_spec(tmp_path).config.option_specs["dns_credential_env"].ui_help
+    for name in (
+        "GODADDYV3_PERSONAL_ACCESS_TOKEN",
+        "CLOUDFLARE_DNS_API_TOKEN",
+        "DO_AUTH_TOKEN",
+        "GANDI_API_KEY",
+        "LINODE_TOKEN",
+        "VULTR_API_KEY",
+    ):
+        assert name in help_text
+    assert "CLOUDFLARE_API_TOKEN" not in help_text
+
+
+def test_the_provider_help_lists_the_providers_one_credential_can_serve(tmp_path: Path) -> None:
+    """One credential field, so the list names the single-token providers.
+
+    ``azure`` is not a Lego provider name (it is ``azuredns``), and
+    ``route53`` / ``ovh`` / ``azuredns`` need more than one credential
+    value — a single token field cannot serve them.
+    """
+    help_text = _traefik_spec(tmp_path).config.option_specs["dns_provider"].ui_help
+    for provider in ("godaddyv3", "cloudflare", "digitalocean", "gandi", "linode", "vultr"):
+        assert provider in help_text
+    for provider in ("azure", "route53", "ovh"):
+        assert provider not in help_text
