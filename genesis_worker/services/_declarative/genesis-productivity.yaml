@@ -106,10 +106,6 @@ compose_template: |
         # a runtime concern).
         PUID: "$options.puid"
         PGID: "$options.pgid"
-        # The cluster's ntfy server. An unset base domain renders
-        # https://ntfy.no-base-domain -- visibly wrong rather than
-        # silently pointing at an unrelated host (ADR-056).
-        GENESIS__NTFY__URL: "https://ntfy.$base_domain"
       volumes:
         # The app's four XDG roots, mapped onto the worker's per-service
         # pre-prepared directories (created by the framework pre-start).
