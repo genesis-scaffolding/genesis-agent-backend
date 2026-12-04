@@ -18,6 +18,7 @@ without starting the container.
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import cast
@@ -29,6 +30,7 @@ from genesis_worker.contracts import (
     ServiceCapabilities,
     ServiceCategory,
     ServiceResourceEstimate,
+    StartResult,
 )
 from genesis_worker.contracts.host import HostInfo
 from genesis_worker.registries import ServiceRegistry
@@ -39,6 +41,7 @@ from genesis_worker.utils.services import (
     DockerService,
     load_service_spec,
 )
+from genesis_worker.utils.services.compose_stack import DockerComposeStack
 from genesis_worker.utils.services.hooks import PreStartHookContext, registered_kinds
 from genesis_worker.utils.services.hooks import run as run_hooks
 
@@ -1309,11 +1312,13 @@ def test_romm_compose_template_resolves_placeholders(tmp_path: Path) -> None:
     assert "$images.romm" in template  # image marker, resolved at render
     assert "$images.romm-db" in template  # image marker, resolved at render
     assert "$options.db_name" not in template  # other options resolved at load
-    # Concrete paths are present (data_dir subpath is "data" so the
-    # data_dir used by compose is ctx.data_dir / "data").
-    assert "library" in template  # $state_dir/library
+    # Concrete paths are present.
     assert "config" in template  # $state_dir/config
-    assert "/roms:/romm/library" in template  # $options.roms_dir -> <media vault>/roms
+    volumes = yaml.safe_load(template)["services"]["romm"]["volumes"]
+    # $options.roms_dir -> <media vault>/romm/roms, mounted at the
+    # library's roms collection — not at the library root.
+    assert f"{tmp_path}/media-vault/romm/roms:/romm/library/roms" in volumes
+    assert f"{tmp_path}/media-vault/romm/roms:/romm/library" not in volumes
 
 
 def test_romm_render_includes_options_and_dirs(tmp_path: Path) -> None:
@@ -1343,7 +1348,9 @@ def test_romm_render_includes_options_and_dirs(tmp_path: Path) -> None:
     assert "$options." not in rendered
     # state/data dir-derived volume paths are concrete, not empty
     assert not re.search(r"^\s*- :/", rendered, re.MULTILINE)
-    assert f"{tmp_path}/media-vault/roms:/romm/library" in rendered
+    assert f"{tmp_path}/media-vault/romm/roms:/romm/library/roms" in rendered
+    assert f"{tmp_path}/media-vault/romm/assets:/romm/assets" in rendered
+    assert f"{tmp_path}/media-vault/romm/resources:/romm/resources" in rendered
     assert f"{tmp_path}/state/db:/var/lib/postgresql/data" in rendered
 
 
@@ -1452,7 +1459,9 @@ def test_romm_declares_writable_dir_hooks_for_library_and_config(tmp_path: Path)
     hooks = [h for h in svc.config.pre_start_hooks if h.get("kind") == "ensure_writable_dir"]
     targets = {h["target"]: h for h in hooks}
     assert set(targets) == {
-        str(tmp_path / "media-vault" / "roms"),
+        str(tmp_path / "media-vault" / "romm" / "roms"),
+        str(tmp_path / "media-vault" / "romm" / "assets"),
+        str(tmp_path / "media-vault" / "romm" / "resources"),
         str(tmp_path / "state" / "config"),
     }
     for hook in targets.values():
@@ -1460,6 +1469,82 @@ def test_romm_declares_writable_dir_hooks_for_library_and_config(tmp_path: Path)
         # chowns to them.
         assert hook["uid"] == 1000
         assert hook["gid"] == 1000
+
+
+def test_romm_storage_options_default_under_the_romm_vault_dir(tmp_path: Path) -> None:
+    """The three storage options point into the vault's romm directory."""
+    svc = load_service_spec(_DECLARATIVE_DIR / "romm.yaml", ctx=service_ctx(tmp_path, name="romm"))
+    assert isinstance(svc, ComposeService)
+    vault = tmp_path / "media-vault" / "romm"
+    for name, leaf in (
+        ("roms_dir", "roms"),
+        ("assets_dir", "assets"),
+        ("resources_dir", "resources"),
+    ):
+        option = svc.config.option_specs[name]
+        assert option.type == "path"
+        assert option.default == str(vault / leaf)
+        assert option.ui_group == "Storage"
+
+
+def test_romm_mounts_the_vault_roms_assets_and_resources(tmp_path: Path) -> None:
+    """The vault's roms, assets and resources are mounted; the library root is not."""
+    svc = load_service_spec(_DECLARATIVE_DIR / "romm.yaml", ctx=service_ctx(tmp_path, name="romm"))
+    assert isinstance(svc, ComposeService)
+    volumes = yaml.safe_load(svc.config.compose_template)["services"]["romm"]["volumes"]
+    vault = tmp_path / "media-vault" / "romm"
+    assert f"{vault / 'roms'}:/romm/library/roms" in volumes
+    assert f"{vault / 'assets'}:/romm/assets" in volumes
+    assert f"{vault / 'resources'}:/romm/resources" in volumes
+    # Only the roms collection comes from the vault — the library root
+    # itself is not mapped.
+    assert f"{vault / 'roms'}:/romm/library" not in volumes
+
+
+def test_romm_creates_its_bind_mount_targets_before_compose_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every bind-mount target exists — and is owned by the worker user or the
+    declared container uid — when compose comes up.
+
+    A compose spec declares its mounts in the template, so the framework's
+    volume pre-creation never runs: Docker would create a missing
+    bind-mount source as root, and the non-root app container could not
+    write it.
+    """
+    monkeypatch.setattr(
+        DockerComposeStack,
+        "pull",
+        lambda self: StartResult(ok=True, message="pulled"),
+    )
+
+    svc = load_service_spec(_DECLARATIVE_DIR / "romm.yaml", ctx=service_ctx(tmp_path, name="romm"))
+    assert isinstance(svc, ComposeService)
+
+    targets = [
+        tmp_path / "media-vault" / "romm" / "roms",
+        tmp_path / "media-vault" / "romm" / "assets",
+        tmp_path / "media-vault" / "romm" / "resources",
+        tmp_path / "state" / "config",
+    ]
+    seen: dict[str, tuple[bool, int]] = {}
+
+    def _up(self: DockerComposeStack, *, env: dict[str, str] | None = None) -> StartResult:
+        for target in targets:
+            seen[str(target)] = (target.is_dir(), target.stat().st_uid if target.exists() else -1)
+        return StartResult(ok=True, message="up")
+
+    monkeypatch.setattr(DockerComposeStack, "up", _up)
+
+    result = svc.start()
+    assert result.ok, result.message
+    assert set(seen) == {str(target) for target in targets}
+    for target in targets:
+        is_dir, uid = seen[str(target)]
+        assert is_dir, f"{target} was not created before compose up"
+        # Owned by the worker user that created it, or by the declared
+        # container uid — never by the root fallback Docker would use.
+        assert uid in (os.getuid(), 1000), f"{target} is owned by uid {uid}"
 
 
 def test_romm_provider_env_option_is_an_env_map(tmp_path: Path) -> None:
