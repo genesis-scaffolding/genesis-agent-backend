@@ -156,8 +156,13 @@ A new registered panel kind in `genesis_worker/utils/services/panels.py`. The st
 | `list[string]` | comma-separated `st.text_input` parsed back to list on save |
 | `list[int]` | comma-separated `st.text_input` parsed to `[int, ...]` |
 | `list[path]` | multi-line text area, one path per line |
-| `env_map` | key/value pair editor (add/remove rows) |
-| `mount_map` | container-path / host-path pair editor |
+| `env_map` | multi-line text area, one `KEY=VALUE` per line (amended by ADR-059) |
+| `mount_map` | multi-line text area, one `<container path>=<host path>` per line (amended by ADR-059) |
+
+The two map rows were originally a key/value row editor (add/remove
+rows). ADR-059 replaced them with text areas: the row editor's session
+state could not survive the dialog's fragment reruns. See
+[ADR-059](adr-059-map-options-edited-as-text.md).
 
 The form lives in a dialog rather than dumping inline on the status
 page — operational info (start / stop, container state, logs) stays

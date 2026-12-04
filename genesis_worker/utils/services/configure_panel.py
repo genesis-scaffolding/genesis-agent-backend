@@ -3,9 +3,10 @@
 The panel renders a Streamlit form from a service's ``config.option_specs``
 (the ``OptionSpec`` dict the loader preserves from the YAML). Each
 option gets the right widget for its declared type; ``ui_label``,
-``ui_help``, and ``ui_group`` drive the visual layout. Persisting
-calls into the worker facade so the file format and rebuild flow
-stay in one place.
+``ui_help``, and ``ui_group`` drive the visual layout. The map types
+(``env_map``, ``mount_map``) are edited as free-form text, one
+``key=value`` per line (ADR-059). Persisting calls into the worker
+facade so the file format and rebuild flow stay in one place.
 
 The panel is the front half of ADR-036: the user changes values
 on the form, the panel writes them to the service's own override
@@ -22,13 +23,14 @@ mock helpers. See ``tests/test_configure_panel.py``.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import streamlit as st
 from pydantic import ValidationError
 
 from ...contracts import InferenceService
+from ..option_parsers import parse_extra_env, parse_extra_mounts
 from ..ports.allocator import DYNAMIC_PORT_RANGE
 from ..ports.markers import is_marker, marker_name
 from .base import DeclarativeServiceBase
@@ -206,104 +208,74 @@ def _render_list(svc: InferenceService, name: str, spec: OptionSpec, current: An
     return None
 
 
-def _render_env_map(svc: InferenceService, name: str, spec: OptionSpec, current: Any) -> Any:
-    """Key/value row editor for ``env_map`` options.
+def _map_to_text(mapping: Mapping[str, Any]) -> str:
+    """Render a map option's value as ``key=value`` lines."""
+    return "\n".join(f"{k}={v}" for k, v in mapping.items())
 
-    Rows live in ``st.session_state`` so they survive reruns. The
-    ``Add row`` / per-row ``Remove`` buttons mutate the row list
-    in place; ``st.rerun`` re-renders the form with the new rows.
+
+def _render_map_area(
+    svc: InferenceService,
+    name: str,
+    spec: OptionSpec,
+    current: Any,
+    *,
+    hint: str,
+    parse: Callable[[str], dict[str, str]],
+    unit: str,
+) -> dict[str, str]:
+    """Edit a map option as free-form text, one ``key=value`` per line.
+
+    ADR-059: the row editor kept its rows in session state and mutated
+    them from buttons, which the dialog's fragment reruns could not
+    survive. A text area owns a single string, so there is no row list
+    to desynchronise and nothing to rerun.
     """
-    rows_key = _widget_key(svc.name, name, "rows")
     label = spec.ui_label or name
     help_text = spec.ui_help or None
-    if rows_key not in st.session_state:
+    key = _widget_key(svc.name, name, "text")
+    existing = dict(current) if isinstance(current, Mapping) else {}
+    if key not in st.session_state:
         # Seed from the current value (ctx.options merge → typed
-        # options instance → ``extra_env`` is a ``dict[str, str]``).
-        existing = dict(current) if isinstance(current, Mapping) else {}
-        st.session_state[rows_key] = [{"k": k, "v": str(v)} for k, v in existing.items()]
+        # options instance → the map is a ``dict``), so an empty text
+        # area cannot wipe the saved map on Apply.
+        st.session_state[key] = _map_to_text(existing)
+    st.caption(hint)
+    raw = st.text_area(label, key=key, height=200, help=help_text)
+    parsed = parse(raw)
+    st.caption(f"`{len(parsed)}` {unit} parsed.")
+    return parsed
 
-    rows = st.session_state[rows_key]
-    if st.button(f"Add {label} row", key=_widget_key(svc.name, name, "add")):
-        rows.append({"k": "", "v": ""})
-        st.rerun()
 
-    new_rows: list[dict[str, str]] = []
-    for i, row in enumerate(rows):
-        cols = st.columns([3, 5, 1])
-        with cols[0]:
-            k = (
-                st.text_input(
-                    "Key", value=row.get("k", ""), key=_widget_key(svc.name, name, f"k-{i}")
-                )
-                or ""
-            )
-        with cols[1]:
-            v = (
-                st.text_input(
-                    "Value", value=row.get("v", ""), key=_widget_key(svc.name, name, f"v-{i}")
-                )
-                or ""
-            )
-        with cols[2]:
-            if st.button("Remove", key=_widget_key(svc.name, name, f"rm-{i}")):
-                # Drop this row from the displayed list; rerun rebuilds.
-                rows.pop(i)
-                st.rerun()
-        if k:
-            new_rows.append({"k": k, "v": v})
-    st.session_state[rows_key] = new_rows
-    if help_text:
-        st.caption(help_text)
-    return {r["k"]: r["v"] for r in new_rows}
+def _render_env_map(svc: InferenceService, name: str, spec: OptionSpec, current: Any) -> Any:
+    """Text editor for ``env_map`` options — one ``KEY=VALUE`` per line."""
+    return _render_map_area(
+        svc,
+        name,
+        spec,
+        current,
+        hint=(
+            "One `KEY=VALUE` per line. Matching quotes are stripped, unquoted spaces "
+            "are preserved, `#` comments and blank lines are ignored."
+        ),
+        parse=parse_extra_env,
+        unit="env var(s)",
+    )
 
 
 def _render_mount_map(svc: InferenceService, name: str, spec: OptionSpec, current: Any) -> Any:
-    """Two-column row editor for ``mount_map`` options (container → host)."""
-    rows_key = _widget_key(svc.name, name, "rows")
-    label = spec.ui_label or name
-    help_text = spec.ui_help or None
-    if rows_key not in st.session_state:
-        existing = dict(current) if isinstance(current, Mapping) else {}
-        st.session_state[rows_key] = [
-            {"container": str(c), "host": str(h)} for c, h in existing.items()
-        ]
-
-    rows = st.session_state[rows_key]
-    if st.button(f"Add {label} row", key=_widget_key(svc.name, name, "add")):
-        rows.append({"container": "", "host": ""})
-        st.rerun()
-
-    new_rows: list[dict[str, str]] = []
-    for i, row in enumerate(rows):
-        cols = st.columns([3, 5, 1])
-        with cols[0]:
-            c_path = (
-                st.text_input(
-                    "Container path",
-                    value=row.get("container", ""),
-                    key=_widget_key(svc.name, name, f"c-{i}"),
-                )
-                or ""
-            )
-        with cols[1]:
-            h_path = (
-                st.text_input(
-                    "Host path",
-                    value=row.get("host", ""),
-                    key=_widget_key(svc.name, name, f"h-{i}"),
-                )
-                or ""
-            )
-        with cols[2]:
-            if st.button("Remove", key=_widget_key(svc.name, name, f"rm-{i}")):
-                rows.pop(i)
-                st.rerun()
-        if c_path and h_path:
-            new_rows.append({"container": c_path, "host": h_path})
-    st.session_state[rows_key] = new_rows
-    if help_text:
-        st.caption(help_text)
-    return {r["container"]: r["host"] for r in new_rows}
+    """Text editor for ``mount_map`` options — container path first."""
+    return _render_map_area(
+        svc,
+        name,
+        spec,
+        current,
+        hint=(
+            "One `<container path>=<host path>` per line. Matching quotes are "
+            "stripped, `#` comments and blank lines are ignored."
+        ),
+        parse=parse_extra_mounts,
+        unit="mount(s)",
+    )
 
 
 def _render_option(svc: InferenceService, name: str, spec: OptionSpec, current: Any) -> Any:
@@ -420,12 +392,10 @@ def _open_configure_dialog(svc: InferenceService) -> None:
     """Modal form. Reads / writes the same persistence layer as before.
 
     The dialog owns the form widgets and the ``Apply`` /
-    ``Apply & restart`` actions. Closing the dialog (via successful
-    ``Apply & restart`` triggering a rerun, or the user closing it
-    manually) discards the in-progress form state — there is no
-    draft persistence, which matches what the inline form did
-    (Streamlit reruns on every interaction; widget state survives
-    via explicit keys, not via dialog scoping).
+    ``Apply & restart`` actions. Only an Apply persists anything: a
+    typed-but-unapplied edit lives in the widgets' session state until
+    the next full app run, never on disk. Closing the dialog therefore
+    discards nothing that was applied, and nothing that was not.
     """
     worker = st.session_state["worker"]
     if not isinstance(svc, DeclarativeServiceBase):

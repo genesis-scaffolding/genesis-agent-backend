@@ -1,4 +1,4 @@
-"""Tests for the ``configure`` UI panel (ADR-036, ADR-057).
+"""Tests for the ``configure`` UI panel (ADR-036, ADR-057, ADR-059).
 
 The panel renders a single ``Configure`` button on the status page;
 clicking it opens an ``@st.dialog`` modal with the auto-generated
@@ -10,6 +10,10 @@ form. Tests split into two pieces because of an AppTest quirk:
   Apply / Apply & restart callbacks are tested by calling the dialog
   function directly so the click lands in a normal script-run
   context.
+
+The map options (``env_map``, ``mount_map``) are edited as free-form
+text, one ``key=value`` per line (ADR-059); the row editor they
+replaced could not survive the dialog's fragment reruns.
 
 The panel writes a service's options to that service's own override
 file, ``<config_dir>/services/<name>.overrides.json`` (ADR-057); the
@@ -169,6 +173,93 @@ def test_trigger_opens_dialog_with_form_widgets(tmp_path: Path) -> None:
     assert "Storage" in subheaders
     assert "Security" in subheaders
     assert "Advanced" in subheaders
+
+
+# --- the map options are edited as text (ADR-059) ---------------------------
+
+
+def test_dialog_renders_text_areas_for_map_options(tmp_path: Path) -> None:
+    """The map options are text areas; the row editor's buttons are gone."""
+    worker = _make_worker(tmp_path)
+    at = _open_dialog(worker, "photoprism")
+
+    assert at.text_area(key="configure-photoprism-extra_env-text") is not None
+    assert at.text_area(key="configure-photoprism-extra_mounts-text") is not None
+    # No add/remove row buttons — the interaction that broke the dialog.
+    assert [b.key for b in at.button if b.key and "add" in b.key] == []
+    assert [b.label for b in at.button if "row" in b.label.lower()] == []
+
+
+def test_text_area_is_seeded_from_the_saved_value(tmp_path: Path) -> None:
+    """The text area shows the persisted map, so Apply cannot wipe it."""
+    worker = _make_worker(tmp_path)
+    worker.write_service_overrides("photoprism", {"extra_env": {"FOO": "bar"}})
+
+    at = _open_dialog(worker, "photoprism")
+
+    assert at.text_area(key="configure-photoprism-extra_env-text").value == "FOO=bar"
+
+
+def test_typed_env_text_persists_to_the_sidecar(tmp_path: Path) -> None:
+    """Typing ``FOO=bar`` and applying writes the map to the sidecar."""
+    worker = _make_worker(tmp_path)
+    at = _open_dialog(worker, "photoprism")
+
+    at.text_area(key="configure-photoprism-extra_env-text").set_value("FOO=bar")
+    at.run()
+    at.button(key="configure-photoprism-apply-").click()
+    at.run()
+
+    assert worker.read_service_overrides("photoprism")["extra_env"] == {"FOO": "bar"}
+
+
+def test_typed_mount_text_persists_to_the_sidecar(tmp_path: Path) -> None:
+    """A mount line is ``<container path>=<host path>``."""
+    worker = _make_worker(tmp_path)
+    at = _open_dialog(worker, "photoprism")
+
+    at.text_area(key="configure-photoprism-extra_mounts-text").set_value("/c=/h")
+    at.run()
+    at.button(key="configure-photoprism-apply-").click()
+    at.run()
+
+    assert worker.read_service_overrides("photoprism")["extra_mounts"] == {"/c": "/h"}
+
+
+def test_edited_text_area_keeps_its_value_across_a_rerun(tmp_path: Path) -> None:
+    """The regression: editing a map option must not reset the form.
+
+    The row editor dropped the row (and the dialog's state with it) as
+    soon as the operator moved between the row's fields.
+    """
+    worker = _make_worker(tmp_path)
+    at = _open_dialog(worker, "photoprism")
+
+    at.text_area(key="configure-photoprism-extra_env-text").set_value("PHOTOPRISM_TEST=1")
+    at.run()
+
+    assert at.text_area(key="configure-photoprism-extra_env-text").value == "PHOTOPRISM_TEST=1"
+    # The dialog is still open — the edit did not close it.
+    assert [s.value for s in at.subheader]
+    # The parsed count tells the operator the line landed.
+    assert any("1` env var(s) parsed" in c.value for c in at.caption), [c.value for c in at.caption]
+
+
+def test_apply_keeps_the_sidecar_shape(tmp_path: Path) -> None:
+    """The persisted JSON keeps the shape the loader and the registry read."""
+    worker = _make_worker(tmp_path)
+    at = _open_dialog(worker, "photoprism")
+
+    at.text_area(key="configure-photoprism-extra_env-text").set_value("FOO=bar")
+    at.run()
+    at.text_area(key="configure-photoprism-extra_mounts-text").set_value("/c=/h")
+    at.run()
+    at.button(key="configure-photoprism-apply-").click()
+    at.run()
+
+    payload = json.loads(_sidecar(tmp_path, "photoprism").read_text())
+    assert payload["extra_env"] == {"FOO": "bar"}
+    assert payload["extra_mounts"] == {"/c": "/h"}
 
 
 # --- the write path: the service's own override file (ADR-057) ------------

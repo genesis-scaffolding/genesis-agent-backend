@@ -384,8 +384,9 @@ compose_template: |
         - $state_dir/romm.env            # the template references it
 ```
 
-The user fills the map in the **configure** panel (a key/value row editor;
-the values land in `<config_dir>/services/<name>.overrides.json`). The
+The user fills the map in the **configure** panel (a text area, one
+`KEY=VALUE` per line — ADR-059; the values land in
+`<config_dir>/services/<name>.overrides.json`). The
 framework writes the map to the declared file before the stack comes up —
 mode `0600`, atomically — and compose hands every entry to the container.
 
