@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import streamlit as st
 
-from genesis_worker.services.comfyui.cli_args import parse_extra_args, parse_extra_env
+from genesis_worker.utils.option_parsers import parse_extra_args, parse_extra_env
 
 SERVICE_NAME = "comfyui"
 

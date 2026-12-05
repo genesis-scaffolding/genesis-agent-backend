@@ -69,6 +69,12 @@ def _render(svc: ComposeService) -> str:
     return svc._render_compose_file(ports=svc.port_binder().resolver()).read_text()
 
 
+def _environment(svc: ComposeService) -> dict[str, str]:
+    """The rendered compose file's environment, as the container sees it."""
+    document = yaml.safe_load(_render(svc))
+    return dict(document["services"]["traefik"]["environment"])
+
+
 # --- identity --------------------------------------------------------------
 
 
@@ -125,6 +131,12 @@ def test_the_ingress_port_stays_fixed(tmp_path: Path) -> None:
     assert "443:443" in _render(svc)
 
 
+def test_default_credential_env_is_the_godaddy_variable(tmp_path: Path) -> None:
+    """The default names the variable the fleet's registrar reads."""
+    svc = _load(tmp_path)
+    assert svc.options.dns_credential_env == "GODADDYV3_PERSONAL_ACCESS_TOKEN"  # type: ignore[attr-defined]
+
+
 def test_the_probe_follows_the_allocated_port(tmp_path: Path) -> None:
     """The health probe watches the allocated host port, not a fixed one."""
     svc = _load(tmp_path)
@@ -144,7 +156,48 @@ def test_health_probe_uses_the_plain_http_ping_entrypoint(tmp_path: Path) -> Non
 
 def test_rendered_compose_carries_the_godaddy_token(tmp_path: Path) -> None:
     svc = _load(tmp_path, options={"dns_api_token": "the-token"})
-    assert 'GODADDYV3_PERSONAL_ACCESS_TOKEN: "the-token"' in _render(svc)
+    assert _environment(svc)["GODADDYV3_PERSONAL_ACCESS_TOKEN"] == "the-token"
+
+
+def test_the_named_credential_env_variable_carries_the_token(tmp_path: Path) -> None:
+    """The operator names the variable — the credential follows that name."""
+    svc = _load(
+        tmp_path,
+        options={"dns_credential_env": "CLOUDFLARE_DNS_API_TOKEN", "dns_api_token": "t"},
+    )
+    environment = _environment(svc)
+    assert environment["CLOUDFLARE_DNS_API_TOKEN"] == "t"
+    assert not [name for name in environment if name.startswith("GODADDYV3_")]
+
+
+def test_an_empty_credential_env_variable_refuses_the_render(tmp_path: Path) -> None:
+    """An empty name would render a variable no client reads — refuse it."""
+    svc = _load(tmp_path, options={"dns_credential_env": "", "dns_api_token": "t"})
+    with pytest.raises(ValueError, match="empty name"):
+        _render(svc)
+    assert not (svc._compose_dir / "docker-compose.yml").exists()
+
+
+def test_a_malformed_credential_env_variable_refuses_the_render(tmp_path: Path) -> None:
+    """A name with a space is not a variable name — refuse it."""
+    svc = _load(tmp_path, options={"dns_credential_env": "GODADDY TOKEN", "dns_api_token": "t"})
+    with pytest.raises(ValueError, match="must match"):
+        _render(svc)
+    assert not (svc._compose_dir / "docker-compose.yml").exists()
+
+
+def test_a_lower_case_credential_env_variable_refuses_the_render(tmp_path: Path) -> None:
+    """Every credential variable a client reads is upper-case.
+
+    A lower-case name is well-formed but silent: the client never looks
+    for it, so no certificate is ever issued.
+    """
+    svc = _load(
+        tmp_path,
+        options={"dns_credential_env": "godaddyv3_personal_access_token", "dns_api_token": "t"},
+    )
+    with pytest.raises(ValueError, match="must match"):
+        _render(svc)
 
 
 def test_rendered_compose_file_is_not_world_readable(tmp_path: Path) -> None:
@@ -257,8 +310,26 @@ def test_orchestrator_options_reach_the_rendered_compose_file(tmp_path: Path) ->
         ),
     )
     rendered = _render(svc)
-    assert 'GODADDYV3_PERSONAL_ACCESS_TOKEN: "pushed-token"' in rendered
+    assert _environment(svc)["GODADDYV3_PERSONAL_ACCESS_TOKEN"] == "pushed-token"
     assert "--certificatesResolvers.letsencrypt.acme.email=a@b.c" in rendered
+
+
+def test_orchestrator_options_name_the_credential_env_variable(tmp_path: Path) -> None:
+    """The orchestrator's push names the variable the credential lands in."""
+    worker = _worker(tmp_path)
+    svc = cast(
+        ComposeService,
+        worker._apply_orchestrator_options(
+            "traefik",
+            {
+                "routes": {},
+                "options": {"dns_credential_env": "DO_AUTH_TOKEN", "dns_api_token": "t"},
+            },
+        ),
+    )
+    environment = _environment(svc)
+    assert environment["DO_AUTH_TOKEN"] == "t"
+    assert "GODADDYV3_PERSONAL_ACCESS_TOKEN" not in environment
 
 
 def test_orchestrator_options_are_persisted_in_the_workers_option_store(tmp_path: Path) -> None:

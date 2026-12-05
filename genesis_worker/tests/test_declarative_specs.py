@@ -18,6 +18,7 @@ without starting the container.
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import cast
@@ -29,6 +30,7 @@ from genesis_worker.contracts import (
     ServiceCapabilities,
     ServiceCategory,
     ServiceResourceEstimate,
+    StartResult,
 )
 from genesis_worker.contracts.host import HostInfo
 from genesis_worker.registries import ServiceRegistry
@@ -39,6 +41,7 @@ from genesis_worker.utils.services import (
     DockerService,
     load_service_spec,
 )
+from genesis_worker.utils.services.compose_stack import DockerComposeStack
 from genesis_worker.utils.services.hooks import PreStartHookContext, registered_kinds
 from genesis_worker.utils.services.hooks import run as run_hooks
 
@@ -83,6 +86,7 @@ _BUILT_IN_SPECS = (
     "actualbudget.yaml",
     "bifrost.yaml",
     "crawl4ai.yaml",
+    "dashboard.yaml",
     "freshrss.yaml",
     "immich.yaml",
     "kavita.yaml",
@@ -617,6 +621,51 @@ def test_ntfy_options_have_configure_panel(tmp_path: Path) -> None:
     assert "configure" in svc.ui_panels
 
 
+# --- dashboard-specific ----------------------------------------------------
+
+
+def test_dashboard_identity(tmp_path: Path) -> None:
+    """The dashboard's identity / category / canonical name match the spec."""
+    svc = _load_spec("dashboard.yaml", tmp_path)
+    assert svc.name == "dashboard"
+    assert svc.display_name == "Cluster Dashboard"
+    assert svc.category == ServiceCategory.UTILITY
+    # The cluster-wide, node-independent label (ADR-051).
+    assert svc.canonical_name() == "dashboard"
+
+
+def test_dashboard_image_and_ports(tmp_path: Path) -> None:
+    """The pinned image and the published port match the verified tag."""
+    svc = _load_spec("dashboard.yaml", tmp_path)
+    assert svc.image_ref == "ghcr.io/gethomepage/homepage:v2.8.0"
+    # Host 8093 -> the image's own container port 3000.
+    assert svc.config.listen_port == 8093
+    assert svc.config.internal_port == 3000
+    assert svc.listen_address == "0.0.0.0:8093"
+    # The image's own healthcheck endpoint.
+    assert svc.config.health_probe_path == "/api/healthcheck"
+    # The host allow-list is mandatory — the image rejects other hosts.
+    assert svc.config.extra_env["HOMEPAGE_ALLOWED_HOSTS"] == "*"
+
+
+def test_dashboard_mounts_the_config_dir_and_materialises_the_body(tmp_path: Path) -> None:
+    """The config dir is the image's config dir; the hook writes services.yaml."""
+    ctx = service_ctx(tmp_path, name="dashboard")
+    svc = load_service_spec(_DECLARATIVE_DIR / "dashboard.yaml", ctx=ctx)
+    assert isinstance(svc, DockerService)
+    # The image reads $CONF_DIR = /app/config.
+    assert svc.config.extra_volumes["/app/config"] == str(ctx.config_dir)
+    hooks = [
+        h for h in svc.config.pre_start_hooks if h["kind"] == "materialize_orchestrator_config"
+    ]
+    assert len(hooks) == 1
+    # The key selects the body's slice the image reads; a body without it
+    # fails the start loudly instead of serving a stale file (ADR-038).
+    assert hooks[0]["key"] == "services"
+    assert hooks[0]["format"] == "yaml"
+    assert hooks[0]["target"] == str(ctx.config_dir / "services.yaml")
+
+
 # --- prometheus-specific ---------------------------------------------------
 
 
@@ -1121,6 +1170,10 @@ def test_service_registry_discovers_declarative_specs(tmp_path: Path) -> None:
     assert freshrss.name == "freshrss"
     assert isinstance(ntfy, DockerService)
     assert isinstance(freshrss, DockerService)
+    # The cluster dashboard rides the same discovery path.
+    dashboard = registry.get("dashboard")
+    assert dashboard.name == "dashboard"
+    assert isinstance(dashboard, DockerService)
 
 
 def test_no_python_crawl4ai_or_sillytavern_modules() -> None:
@@ -1259,11 +1312,13 @@ def test_romm_compose_template_resolves_placeholders(tmp_path: Path) -> None:
     assert "$images.romm" in template  # image marker, resolved at render
     assert "$images.romm-db" in template  # image marker, resolved at render
     assert "$options.db_name" not in template  # other options resolved at load
-    # Concrete paths are present (data_dir subpath is "data" so the
-    # data_dir used by compose is ctx.data_dir / "data").
-    assert "library" in template  # $state_dir/library
+    # Concrete paths are present.
     assert "config" in template  # $state_dir/config
-    assert "/roms:/romm/library" in template  # $options.roms_dir -> <media vault>/roms
+    volumes = yaml.safe_load(template)["services"]["romm"]["volumes"]
+    # $options.roms_dir -> <media vault>/romm/roms, mounted at the
+    # library's roms collection — not at the library root.
+    assert f"{tmp_path}/media-vault/romm/roms:/romm/library/roms" in volumes
+    assert f"{tmp_path}/media-vault/romm/roms:/romm/library" not in volumes
 
 
 def test_romm_render_includes_options_and_dirs(tmp_path: Path) -> None:
@@ -1293,7 +1348,9 @@ def test_romm_render_includes_options_and_dirs(tmp_path: Path) -> None:
     assert "$options." not in rendered
     # state/data dir-derived volume paths are concrete, not empty
     assert not re.search(r"^\s*- :/", rendered, re.MULTILINE)
-    assert f"{tmp_path}/media-vault/roms:/romm/library" in rendered
+    assert f"{tmp_path}/media-vault/romm/roms:/romm/library/roms" in rendered
+    assert f"{tmp_path}/media-vault/romm/assets:/romm/assets" in rendered
+    assert f"{tmp_path}/media-vault/romm/resources:/romm/resources" in rendered
     assert f"{tmp_path}/state/db:/var/lib/postgresql/data" in rendered
 
 
@@ -1402,7 +1459,9 @@ def test_romm_declares_writable_dir_hooks_for_library_and_config(tmp_path: Path)
     hooks = [h for h in svc.config.pre_start_hooks if h.get("kind") == "ensure_writable_dir"]
     targets = {h["target"]: h for h in hooks}
     assert set(targets) == {
-        str(tmp_path / "media-vault" / "roms"),
+        str(tmp_path / "media-vault" / "romm" / "roms"),
+        str(tmp_path / "media-vault" / "romm" / "assets"),
+        str(tmp_path / "media-vault" / "romm" / "resources"),
         str(tmp_path / "state" / "config"),
     }
     for hook in targets.values():
@@ -1410,6 +1469,82 @@ def test_romm_declares_writable_dir_hooks_for_library_and_config(tmp_path: Path)
         # chowns to them.
         assert hook["uid"] == 1000
         assert hook["gid"] == 1000
+
+
+def test_romm_storage_options_default_under_the_romm_vault_dir(tmp_path: Path) -> None:
+    """The three storage options point into the vault's romm directory."""
+    svc = load_service_spec(_DECLARATIVE_DIR / "romm.yaml", ctx=service_ctx(tmp_path, name="romm"))
+    assert isinstance(svc, ComposeService)
+    vault = tmp_path / "media-vault" / "romm"
+    for name, leaf in (
+        ("roms_dir", "roms"),
+        ("assets_dir", "assets"),
+        ("resources_dir", "resources"),
+    ):
+        option = svc.config.option_specs[name]
+        assert option.type == "path"
+        assert option.default == str(vault / leaf)
+        assert option.ui_group == "Storage"
+
+
+def test_romm_mounts_the_vault_roms_assets_and_resources(tmp_path: Path) -> None:
+    """The vault's roms, assets and resources are mounted; the library root is not."""
+    svc = load_service_spec(_DECLARATIVE_DIR / "romm.yaml", ctx=service_ctx(tmp_path, name="romm"))
+    assert isinstance(svc, ComposeService)
+    volumes = yaml.safe_load(svc.config.compose_template)["services"]["romm"]["volumes"]
+    vault = tmp_path / "media-vault" / "romm"
+    assert f"{vault / 'roms'}:/romm/library/roms" in volumes
+    assert f"{vault / 'assets'}:/romm/assets" in volumes
+    assert f"{vault / 'resources'}:/romm/resources" in volumes
+    # Only the roms collection comes from the vault — the library root
+    # itself is not mapped.
+    assert f"{vault / 'roms'}:/romm/library" not in volumes
+
+
+def test_romm_creates_its_bind_mount_targets_before_compose_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every bind-mount target exists — and is owned by the worker user or the
+    declared container uid — when compose comes up.
+
+    A compose spec declares its mounts in the template, so the framework's
+    volume pre-creation never runs: Docker would create a missing
+    bind-mount source as root, and the non-root app container could not
+    write it.
+    """
+    monkeypatch.setattr(
+        DockerComposeStack,
+        "pull",
+        lambda self: StartResult(ok=True, message="pulled"),
+    )
+
+    svc = load_service_spec(_DECLARATIVE_DIR / "romm.yaml", ctx=service_ctx(tmp_path, name="romm"))
+    assert isinstance(svc, ComposeService)
+
+    targets = [
+        tmp_path / "media-vault" / "romm" / "roms",
+        tmp_path / "media-vault" / "romm" / "assets",
+        tmp_path / "media-vault" / "romm" / "resources",
+        tmp_path / "state" / "config",
+    ]
+    seen: dict[str, tuple[bool, int]] = {}
+
+    def _up(self: DockerComposeStack, *, env: dict[str, str] | None = None) -> StartResult:
+        for target in targets:
+            seen[str(target)] = (target.is_dir(), target.stat().st_uid if target.exists() else -1)
+        return StartResult(ok=True, message="up")
+
+    monkeypatch.setattr(DockerComposeStack, "up", _up)
+
+    result = svc.start()
+    assert result.ok, result.message
+    assert set(seen) == {str(target) for target in targets}
+    for target in targets:
+        is_dir, uid = seen[str(target)]
+        assert is_dir, f"{target} was not created before compose up"
+        # Owned by the worker user that created it, or by the declared
+        # container uid — never by the root fallback Docker would use.
+        assert uid in (os.getuid(), 1000), f"{target} is owned by uid {uid}"
 
 
 def test_romm_provider_env_option_is_an_env_map(tmp_path: Path) -> None:
@@ -2160,3 +2295,60 @@ def test_genesis_agent_context_declares_its_ports_and_canonical_name(tmp_path: P
         ("api", False, 8766),
     ]
     assert svc.declared_host_ports() == (3001, 8766)
+
+
+# --- the ACME credential's variable name (ADR-058) --------------------------
+
+
+def _traefik_spec(tmp_path: Path) -> ComposeService:
+    svc = load_service_spec(
+        _DECLARATIVE_DIR / "traefik.yaml",
+        ctx=service_ctx(tmp_path, name="traefik"),
+    )
+    assert isinstance(svc, ComposeService)
+    return svc
+
+
+def test_traefik_declares_the_acme_credential_env_option(tmp_path: Path) -> None:
+    """The credential's variable name is an ordinary string option (ADR-058)."""
+    svc = _traefik_spec(tmp_path)
+    spec = svc.config.option_specs["dns_credential_env"]
+    assert spec.type == "string"
+    assert spec.default == "GODADDYV3_PERSONAL_ACCESS_TOKEN"
+    assert spec.ui_label == "ACME credential env var"
+    assert spec.ui_group == "TLS"
+    assert svc.options.dns_credential_env == "GODADDYV3_PERSONAL_ACCESS_TOKEN"  # type: ignore[attr-defined]
+
+
+def test_the_credential_env_hint_lists_the_names_lego_reads(tmp_path: Path) -> None:
+    """The hint carries the verified names — not the ones the brief guessed.
+
+    Lego reads ``CLOUDFLARE_DNS_API_TOKEN``; there is no
+    ``CLOUDFLARE_API_TOKEN``. A hint with the wrong names would
+    reproduce the very failure this option fixes.
+    """
+    help_text = _traefik_spec(tmp_path).config.option_specs["dns_credential_env"].ui_help
+    for name in (
+        "GODADDYV3_PERSONAL_ACCESS_TOKEN",
+        "CLOUDFLARE_DNS_API_TOKEN",
+        "DO_AUTH_TOKEN",
+        "GANDI_API_KEY",
+        "LINODE_TOKEN",
+        "VULTR_API_KEY",
+    ):
+        assert name in help_text
+    assert "CLOUDFLARE_API_TOKEN" not in help_text
+
+
+def test_the_provider_help_lists_the_providers_one_credential_can_serve(tmp_path: Path) -> None:
+    """One credential field, so the list names the single-token providers.
+
+    ``azure`` is not a Lego provider name (it is ``azuredns``), and
+    ``route53`` / ``ovh`` / ``azuredns`` need more than one credential
+    value — a single token field cannot serve them.
+    """
+    help_text = _traefik_spec(tmp_path).config.option_specs["dns_provider"].ui_help
+    for provider in ("godaddyv3", "cloudflare", "digitalocean", "gandi", "linode", "vultr"):
+        assert provider in help_text
+    for provider in ("azure", "route53", "ovh"):
+        assert provider not in help_text

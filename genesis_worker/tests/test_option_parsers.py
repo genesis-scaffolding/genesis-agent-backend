@@ -1,8 +1,16 @@
-"""Tests for ``comfyui.cli_args.parse_extra_args`` and ``parse_extra_env``."""
+"""Tests for the option parsers (ADR-059).
+
+``parse_extra_args`` / ``parse_extra_env`` serve the ComfyUI Runtime
+page; ``parse_extra_mounts`` serves the configure panel's mount editor.
+"""
 
 from __future__ import annotations
 
-from genesis_worker.services.comfyui.cli_args import parse_extra_args, parse_extra_env
+from genesis_worker.utils.option_parsers import (
+    parse_extra_args,
+    parse_extra_env,
+    parse_extra_mounts,
+)
 
 
 def test_single_flag_per_line_stays_single_token() -> None:
@@ -132,3 +140,47 @@ def test_env_value_with_equals_in_it() -> None:
 
 def test_env_whitespace_around_key_stripped() -> None:
     assert parse_extra_env("  HF_HOME  =/cache") == {"HF_HOME": "/cache"}
+
+
+# --- parse_extra_mounts ----------------------------------------------------
+
+
+def test_mount_parses_container_and_host_path() -> None:
+    """The container path is the key, the host path the value."""
+    assert parse_extra_mounts("/photoprism/cache=/srv/cache") == {"/photoprism/cache": "/srv/cache"}
+
+
+def test_mount_skips_lines_without_equals() -> None:
+    raw = "/photoprism/cache=/srv/cache\nNOT_A_VALID_LINE"
+    assert parse_extra_mounts(raw) == {"/photoprism/cache": "/srv/cache"}
+
+
+def test_mount_skips_blank_and_comment_lines() -> None:
+    raw = "\n# a comment\n/photoprism/cache=/srv/cache\n\n# another\n/photos=/srv/photos"
+    assert parse_extra_mounts(raw) == {
+        "/photoprism/cache": "/srv/cache",
+        "/photos": "/srv/photos",
+    }
+
+
+def test_mount_requires_both_sides() -> None:
+    """An empty container path or an empty host path is not a mount."""
+    raw = "/photoprism/cache=/srv/cache\n=/srv/other\n/photoprism/thumbs="
+    assert parse_extra_mounts(raw) == {"/photoprism/cache": "/srv/cache"}
+
+
+def test_mount_strips_quotes_and_whitespace() -> None:
+    """The value's surrounding quotes come off; the whitespace goes too."""
+    assert parse_extra_mounts('  /photoprism/cache  =  "/srv/cache"  ') == {
+        "/photoprism/cache": "/srv/cache"
+    }
+
+
+def test_mount_value_may_contain_equals() -> None:
+    """``partition`` on the first ``=`` so a literal ``=`` in the path survives."""
+    assert parse_extra_mounts("/data=/srv/a=b") == {"/data": "/srv/a=b"}
+
+
+def test_mount_empty_input() -> None:
+    assert parse_extra_mounts("") == {}
+    assert parse_extra_mounts("\n\n# only comments\n") == {}

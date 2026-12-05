@@ -35,21 +35,29 @@
 # ------------------------
 # The proxy has no public IP and no inbound port 80, so the HTTP-01
 # challenge is impossible. We use the DNS-01 challenge, which needs a
-# DNS provider credential. The fleet's registrar is GoDaddy, and the
-# Lego library embedded in the official Traefik image ships a
-# first-party ``godaddyv3`` provider: it reads ONE environment
-# variable, ``GODADDYV3_PERSONAL_ACCESS_TOKEN`` — a GoDaddy Personal
-# Access Token, which is what the Domains v3 API requires. The legacy
+# DNS provider credential. Every Lego provider reads its credential
+# from the environment, under a variable of its own, so the NAME of
+# that variable is the operator's choice: it is the
+# ``dns_credential_env`` option, and the compose template renders the
+# credential under the name it carries. The framework does not know
+# the provider-to-variable mapping — the option's hint lists the names
+# Lego reads.
+#
+# The fleet's registrar is GoDaddy, and the Lego library embedded in
+# the official Traefik image ships a first-party ``godaddyv3``
+# provider: it reads ONE environment variable,
+# ``GODADDYV3_PERSONAL_ACCESS_TOKEN`` — a GoDaddy Personal Access
+# Token, which is what the Domains v3 API requires. The legacy
 # ``godaddy`` provider (an ``sso-key`` pair) is deprecated for Domains
-# through 2026 and does not work with v3 at all.
+# through 2026 and does not work with v3 at all. That variable name is
+# the option's default, so an untouched installation keeps working.
 #
 # The PAT needs the ``domains.dns:update`` scope (create, update and
 # delete DNS zone records); a write scope satisfies the reads for the
-# same resource. The provider name and the credential are options — the
-# orchestrator pushes them with the route table, and the worker's own
-# Configure panel can set them for single-node work. Another provider
-# needs its own credential variable, so switching providers is not only
-# this field.
+# same resource. The provider name, the credential and the variable's
+# name are options — the orchestrator pushes them with the route table,
+# and the worker's own Configure panel can set them for single-node
+# work.
 #
 # CONFIG DIR — what the orchestrator is expected to write
 # -------------------------------------------------------
@@ -145,13 +153,19 @@ options:
     type: string
     default: "godaddyv3"
     ui_label: DNS provider
-    ui_help: "Traefik DNS-01 provider name (lego): godaddyv3 (the GoDaddy case — Personal Access Token), cloudflare, route53, ovh, azure, digitalocean, gandi, linode, vultr. Another provider needs its own credential variable, so switching providers is not only this field."
+    ui_help: "Traefik DNS-01 provider name (lego): godaddyv3 (the GoDaddy case — Personal Access Token), cloudflare, digitalocean, gandi, linode, vultr. Each provider reads its credential from its own environment variable — name it in the ACME credential env var field."
     ui_group: TLS
   dns_api_token:
     type: string
     default: ""
     ui_label: DNS API token
-    ui_help: "The DNS provider credential — for GoDaddy a Personal Access Token with the domains.dns:update scope (create, update and delete DNS zone records)."
+    ui_help: "The DNS provider credential — for GoDaddy a Personal Access Token with the domains.dns:update scope (create, update and delete DNS zone records). It reaches the container under the variable named in the ACME credential env var field."
+    ui_group: TLS
+  dns_credential_env:
+    type: string
+    default: "GODADDYV3_PERSONAL_ACCESS_TOKEN"
+    ui_label: ACME credential env var
+    ui_help: "The name of the environment variable the ACME credential is written to. It must be the variable the DNS provider's own client reads: godaddyv3 → GODADDYV3_PERSONAL_ACCESS_TOKEN, cloudflare → CLOUDFLARE_DNS_API_TOKEN, digitalocean → DO_AUTH_TOKEN, gandi → GANDI_API_KEY, linode → LINODE_TOKEN, vultr → VULTR_API_KEY (Lego v5, as embedded in traefik v3.7). Upper-case letters, digits and underscores only. The credential itself is the 'DNS API token' field above."
     ui_group: TLS
 
 pre_start_hooks:
@@ -183,9 +197,10 @@ compose_template: |
         # health probe is HTTP-only.
         - "$options.listen_host:$options.listen_port:8080"
       environment:
-        # Lego (embedded in the official image) reads the GoDaddy
-        # Personal Access Token from the environment.
-        GODADDYV3_PERSONAL_ACCESS_TOKEN: "$options.dns_api_token"
+        # Lego (embedded in the official image) reads the DNS provider
+        # credential from the environment, under the variable the
+        # operator named (the "dns_credential_env" option).
+        "$options.dns_credential_env": "$options.dns_api_token"
       volumes:
         # The PARENT of dynamic/ is mounted — Traefik watches the
         # directory, and a bind mount over the watched dir itself
