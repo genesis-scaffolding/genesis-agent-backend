@@ -28,6 +28,7 @@ from typing import Literal
 
 import streamlit as st
 
+from genesis_worker.ui._backup_panel import render_backup_panel
 from genesis_worker.utils.config_overrides import read_user_overrides
 from genesis_worker.utils.models import SettingSnapshot
 from genesis_worker.utils.ui._nav import switch_to
@@ -238,6 +239,9 @@ with st.container(border=True):
                         use_container_width=True,
                     ):
                         switch_to(pages[0])
+
+
+render_backup_panel(worker)
 
 
 __all__ = []

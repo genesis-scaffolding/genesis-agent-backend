@@ -11,6 +11,8 @@ from genesis_worker.contracts import (
     SecretsAccessor,
     ServiceContext,
     SourceContext,
+    StartResult,
+    StopResult,
 )
 from genesis_worker.contracts.host import HostInfo
 
@@ -76,4 +78,50 @@ def service_ctx(
     )
 
 
-__all__ = ["service_ctx", "source_ctx"]
+class FakeService:
+    """A service double for the backup tests — no docker, no tmux.
+
+    Satisfies the backup subsystem's ``ServiceHandle`` protocol: the
+    quiesce only ever talks to a service through ``is_running`` /
+    ``stop`` / ``start`` / ``wait_ready``.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        running: bool = False,
+        stop_ok: bool = True,
+        start_ok: bool = True,
+        ready: bool = True,
+    ) -> None:
+        self.name = name
+        self.running = running
+        self.stop_ok = stop_ok
+        self.start_ok = start_ok
+        self.ready = ready
+        self.events: list[str] = []
+
+    def is_running(self) -> bool:
+        return self.running
+
+    def stop(self) -> StopResult:
+        self.events.append("stop")
+        if not self.stop_ok:
+            return StopResult(ok=False, message="refused to stop")
+        self.running = False
+        return StopResult(ok=True, message="stopped")
+
+    def start(self) -> StartResult:
+        self.events.append("start")
+        if not self.start_ok:
+            return StartResult(ok=False, message="refused to start")
+        self.running = True
+        return StartResult(ok=True, message="started")
+
+    def wait_ready(self, timeout_s: float) -> bool:
+        self.events.append("ready")
+        return self.ready
+
+
+__all__ = ["FakeService", "service_ctx", "source_ctx"]

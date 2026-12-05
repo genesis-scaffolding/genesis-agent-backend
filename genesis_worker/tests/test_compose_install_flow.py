@@ -95,6 +95,10 @@ def _make_worker(tmp_path: Path) -> GenesisWorker:
             cache_dir=tmp_path / "cache",
             state_dir=tmp_path / "state",
             log_dir=tmp_path / "log",
+            # Hermetic: the paperless spec mounts the media vault's
+            # consume directory, and the worker creates what it mounts.
+            vault_path=tmp_path / "vault",
+            media_vault_path=tmp_path / "media-vault",
         )
     )
     return GenesisWorker(settings=settings)
@@ -361,7 +365,10 @@ def test_start_after_a_clean_install_uses_the_pulled_images(
 
     result = svc.start()
     assert result.ok, result.message
-    assert calls == ["pull", "up"]
+    # The images are already present (the install pulled them), so the
+    # start skips the explicit pull — ``docker compose up -d`` pulls
+    # only what is missing (ADR-050).
+    assert calls == ["up"]
 
     compose_file = worker.settings.paths.state_dir / "paperless" / "compose" / "docker-compose.yml"
     body = compose_file.read_text()
@@ -419,3 +426,51 @@ def test_compose_spec_with_an_undeclared_template_image_is_rejected(
 
     with pytest.raises(ValueError, match="redis:7"):
         load_service_spec(path, ctx=service_ctx(tmp_path, name="paperless"))
+
+
+def test_the_start_pre_creates_the_bind_mount_targets_as_the_host_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The install flow still works — and the daemon does not create the dirs.
+
+    ``docker compose up`` creates a missing bind-mount source as root,
+    and the host user is then unable to read what the container writes
+    there (ADR-050 §9).
+    """
+    import os
+
+    import yaml
+
+    worker = _make_worker(tmp_path)
+    svc = worker.service("paperless")
+    assert isinstance(svc, ComposeService)
+
+    monkeypatch.setattr(
+        DockerComposeStack,
+        "up",
+        lambda self, *, env=None: StartResult(ok=True, message="up"),
+    )
+    monkeypatch.setattr(
+        DockerComposeStack,
+        "pull",
+        lambda self: StartResult(ok=True, message="pulled"),
+    )
+    monkeypatch.setattr(DockerContainer, "image_present", staticmethod(lambda ref: True))
+
+    result = svc.start()
+    assert result.ok, result.message
+
+    compose_file = worker.settings.paths.state_dir / "paperless" / "compose" / "docker-compose.yml"
+    document = yaml.safe_load(compose_file.read_text())
+    sources = [
+        entry.split(":")[0]
+        for spec in document["services"].values()
+        for entry in spec.get("volumes", [])
+    ]
+    assert sources, "the paperless stack declares bind mounts"
+    for source in sources:
+        path = Path(source)
+        assert path.exists(), f"{path} was not created by the worker"
+        assert path.stat().st_uid == os.getuid(), f"{path} is not the worker's"
+    # The data directories are directories the worker created.
+    assert (worker.settings.paths.data_dir / "paperless" / "data").is_dir()

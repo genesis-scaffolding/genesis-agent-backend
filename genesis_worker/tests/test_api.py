@@ -606,6 +606,41 @@ def test_session_unknown_returns_404(client: TestClient) -> None:
     assert r.status_code == 404
 
 
+# --- /v1/backups (ADR-050) ---------------------------------------------------
+
+
+def test_the_backups_router_is_registered(client: TestClient) -> None:
+    """The backup endpoints are wired into the app."""
+    r = client.get("/v1/backups")
+    assert r.status_code == 200
+
+
+def test_the_backup_status_shape(client: TestClient) -> None:
+    r = client.get("/v1/backups")
+    assert r.status_code == 200
+    body = r.json()
+    assert set(body) == {"settings", "archives", "last_report", "job", "preflight"}
+    assert set(body["settings"]) >= {
+        "keep",
+        "restart_batch",
+        "stop_timeout_s",
+        "services",
+        "include_paths",
+        "exclude_globs",
+        "include_vaults",
+    }
+
+
+def test_the_backup_archives_shape(client: TestClient) -> None:
+    r = client.get("/v1/backups/archives")
+    assert r.status_code == 200
+    assert r.json() == []
+
+
+def test_the_backup_job_of_an_unknown_id_returns_404(client: TestClient) -> None:
+    assert client.get("/v1/backups/jobs/nope").status_code == 404
+
+
 # --- Module hygiene ----------------------------------------------------------
 
 

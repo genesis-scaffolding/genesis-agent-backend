@@ -89,6 +89,56 @@ def _assert_env_var_names(body: str, where: str) -> None:
                 )
 
 
+def _bind_mount_sources(compose_file: Path) -> list[str]:
+    """The host paths the rendered compose file bind-mounts.
+
+    A named volume (``db-data:/var/lib/postgresql/data``) is not a
+    host path, and a relative or ``${...}``-interpolated source is not
+    one the worker can own — both are skipped. Everything else is an
+    absolute host path the daemon would create as root.
+    """
+    try:
+        document = yaml.safe_load(compose_file.read_text())
+    except (OSError, yaml.YAMLError):
+        return []
+    if not isinstance(document, dict):
+        return []
+    services = document.get("services")
+    if not isinstance(services, dict):
+        return []
+    out: list[str] = []
+    for spec in services.values():
+        if not isinstance(spec, dict):
+            continue
+        volumes = spec.get("volumes")
+        if not isinstance(volumes, list):
+            continue
+        for entry in volumes:
+            source = _bind_mount_source(entry)
+            if source and source not in out:
+                out.append(source)
+    return out
+
+
+def _bind_mount_source(entry: Any) -> str:
+    """The host path of one compose ``volumes:`` entry, or an empty string."""
+    if isinstance(entry, str):
+        # ``src:dst[:ro]`` — a named volume has no leading slash.
+        parts = entry.split(":")
+        if len(parts) < 2:
+            return ""
+        source = parts[0]
+    elif isinstance(entry, dict):
+        if entry.get("type") != "bind":
+            return ""
+        source = str(entry.get("source", ""))
+    else:
+        return ""
+    if not source.startswith("/") or "$" in source:
+        return ""
+    return source
+
+
 def _split_ports_entry(entry: str) -> tuple[str, int] | None:
     """(host_port, container_port) of a compose ``ports:`` entry, or ``None``.
 
@@ -363,8 +413,15 @@ class ComposeService(DeclarativeServiceBase[ComposeServiceConfig]):
         return self._stack.logs(tail_lines=tail_lines)
 
     def _ensure_volume_dirs(self) -> None:
+        """Pre-create the spec's top-level ``volumes:`` block as the host user.
+
+        Same rule as the bind mounts below: create what is missing, never
+        touch what exists (ADR-050 §9).
+        """
         for host_path_str in self.config.extra_volumes.values():
             host_path = Path(str(host_path_str))
+            if host_path.exists() or host_path.is_symlink():
+                continue
             try:
                 host_path.mkdir(parents=True, exist_ok=True)
             except OSError:
@@ -373,6 +430,30 @@ class ComposeService(DeclarativeServiceBase[ComposeServiceConfig]):
                 os.chown(host_path, self._puid, self._pgid)
             except OSError:
                 pass
+
+    def _ensure_bind_mount_dirs(self, compose_file: Path) -> None:
+        """Pre-create the rendered compose file's bind-mount sources.
+
+        Without this, ``docker compose up`` creates every missing
+        bind-mount source as **root** — and the host user is then unable
+        to read (or remove) what the container writes there. The worker
+        creates the same directories instead, as the host user.
+
+        The rule is *create what is missing, never touch what exists*:
+        an existing directory keeps its owner and mode, so the
+        ``ensure_writable_dir`` hook still decides the mode for the
+        images that need a foreign uid.
+        """
+        for source in _bind_mount_sources(compose_file):
+            path = Path(source)
+            if path.exists() or path.is_symlink():
+                continue
+            try:
+                path.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                # The daemon would have created it as root; the worker
+                # cannot do better here, and the run continues.
+                continue
 
     def _render_compose_file(self, ports: Callable[[str], int] | None = None) -> Path:
         """Write the compose file to disk.
@@ -436,17 +517,27 @@ class ComposeService(DeclarativeServiceBase[ComposeServiceConfig]):
         self._write_env_file()
 
         # Render with the effective tags and the allocated ports, then pull
-        # anything missing. A full ``docker compose pull`` makes start()
-        # self-sufficient: it fetches every declared image at its rendered
-        # tag (idempotent — present images are skipped), so a fresh install
-        # never hits a half-pulled stack. The UI install axis still records
-        # version selections; this just guarantees the whole stack exists
-        # before ``up``.
-        self._render_compose_file(ports=self.port_binder().resolver())
+        # anything missing. When an image is absent, a full ``docker
+        # compose pull`` makes start() self-sufficient: it fetches every
+        # declared image at its rendered tag (idempotent — present images
+        # are skipped), so a fresh install never hits a half-pulled stack.
+        # The UI install axis still records version selections; this just
+        # guarantees the whole stack exists before ``up``.
+        #
+        # The pull is skipped when every rendered image is already present
+        # locally: ``docker compose up -d`` pulls only what is missing, and
+        # a stop-all / restart-all cycle must not re-check the registry for
+        # every stack on the node (ADR-050).
+        compose_file = self._render_compose_file(ports=self.port_binder().resolver())
 
-        pull = self._stack.pull()
-        if not pull.ok:
-            return pull
+        # The bind-mount targets are created by the worker, as the host
+        # user — the daemon would create them as root (ADR-050 §9).
+        self._ensure_bind_mount_dirs(compose_file)
+
+        if not all(DockerContainer.image_present(img) for img in self._stack_images()):
+            pull = self._stack.pull()
+            if not pull.ok:
+                return pull
 
         return self._stack.up(env=self._compose_process_env())
 

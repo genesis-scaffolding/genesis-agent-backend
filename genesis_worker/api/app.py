@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from .deps import get_worker
-from .routes import catalog, health, host, metrics, paths, services, sessions, sources
+from .routes import backups, catalog, health, host, metrics, paths, services, sessions, sources
 
 
 @asynccontextmanager
@@ -29,6 +29,7 @@ def create_app() -> FastAPI:
     app.include_router(paths.router, prefix="/v1")
     app.include_router(sources.router, prefix="/v1")
     app.include_router(services.router, prefix="/v1")
+    app.include_router(backups.router, prefix="/v1")
     app.include_router(catalog.router, prefix="/v1")
     app.include_router(sessions.router, prefix="/v1")
     return app
