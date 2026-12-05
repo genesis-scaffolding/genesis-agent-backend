@@ -425,3 +425,63 @@ def test_the_gaps_of_an_indexed_archive_never_read_the_manifest(
     monkeypatch.setattr(archive_module, "read_manifest", boom)
 
     assert worker.backup_archive_gaps(name) == ["data/immich/db"]
+
+
+def test_an_empty_gap_record_is_authoritative(
+    worker: GenesisWorker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A record with no gaps answers "no gaps" — the manifest is not read.
+
+    The other way round, the manifest would be decompressed on every
+    render of the restore panel — for every *complete* archive, which
+    is the common case. A future change that only answers from a record
+    with gaps would bring that back, silently.
+    """
+    import io
+    import json
+    import tarfile
+
+    from genesis_worker.utils.backups import archive as archive_module
+    from genesis_worker.utils.state.backups import (
+        BackupArchiveRecord,
+        BackupState,
+        write_backup_state,
+    )
+
+    name = "backup-2026-11-23T14-30-00.tar.gz"
+    archive = worker.backup_path()
+    archive.mkdir(parents=True, exist_ok=True)
+    # The archive itself does carry gaps — the record says it does not.
+    manifest = {
+        "schema_version": 2,
+        "complete": False,
+        "skipped": [{"path": "data/immich/db", "source": "x", "reason": "permission denied"}],
+        "scope": [],
+        "files": [],
+    }
+    raw = json.dumps(manifest).encode()
+    with tarfile.open(archive / name, "w:gz") as tar:
+        info = tarfile.TarInfo("manifest.json")
+        info.size = len(raw)
+        tar.addfile(info, io.BytesIO(raw))
+    write_backup_state(
+        worker.settings.paths.state_dir,
+        BackupState(
+            archives=(
+                BackupArchiveRecord(
+                    name=name,
+                    size_bytes=10,
+                    created_at="2026-11-23T14:30:00+00:00",
+                    skipped_paths=(),
+                    skipped_count=0,
+                ),
+            )
+        ),
+    )
+
+    def boom(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        raise AssertionError("the manifest must not be read for an indexed archive")
+
+    monkeypatch.setattr(archive_module, "read_manifest", boom)
+
+    assert worker.backup_archive_gaps(name) == []

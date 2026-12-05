@@ -68,13 +68,27 @@ def _render_status(worker: Any) -> dict[str, Any]:
         if last.get("complete") is False:
             skipped = [str(p) for p in last.get("skipped_paths") or []]
             count = int(last.get("skipped_count") or len(skipped))
+            archive_gaps = [str(p) for p in last.get("archive_skipped_paths") or []]
+            archive_count = int(last.get("archive_skipped_count") or len(archive_gaps))
             if last.get("kind") == "restore":
-                st.warning(
-                    f"The last restore could not carry over {count} excluded path(s) — "
-                    "the pre-restore copy was kept, and the excluded paths (the "
-                    "installed binaries, the cache) are not in the restored tree: "
-                    + ", ".join(skipped[:20])
-                )
+                if skipped:
+                    kept = [str(p) for p in last.get("kept_copies") or []]
+                    kept_note = (
+                        "the pre-restore copy was kept at " + ", ".join(kept)
+                        if kept
+                        else "the pre-restore copy was removed"
+                    )
+                    st.warning(
+                        f"The last restore could not carry over {count} excluded path(s) — "
+                        f"{kept_note}, and the excluded paths (the installed binaries, the "
+                        "cache) are not in the restored tree: " + ", ".join(skipped[:20])
+                    )
+                else:
+                    st.warning(
+                        f"The last restore used an incomplete archive — {archive_count} "
+                        "path(s) were never archived and did not come back: "
+                        + ", ".join(archive_gaps[:20])
+                    )
             else:
                 st.warning(
                     f"The last archive is incomplete — {count} path(s) could not be "

@@ -248,6 +248,8 @@ One job's state, progress log and report.
     `archive_skipped_count`, `complete` and `preflight`.
   - `skipped_paths` are the paths that are not in the archive — the
     build's skips plus what the preflight knew would not be readable.
+    In a **restore** report they are the excluded paths that could not
+    be carried over from the pre-restore copy.
     `archive_skipped_paths` are the gaps the archive itself records.
     `complete` is `false` when there is a gap.
   - The two path lists carry **the first 50** paths; the matching

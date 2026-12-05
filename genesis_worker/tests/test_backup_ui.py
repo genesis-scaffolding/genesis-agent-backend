@@ -285,7 +285,77 @@ def test_a_restore_report_that_could_not_carry_over_says_so(tmp_path: Path) -> N
 
     at = _render(worker)
     warnings = " ".join(str(w.value) for w in at.warning)
-    assert "could not carry over" in warnings
-    assert "pre-restore copy" in warnings
+    assert "could not carry over 1 excluded path(s)" in warnings
     assert "data/immich/installs" in warnings
     assert "the last archive is incomplete" not in warnings
+    # No copy was kept — the panel must not claim that one was.
+    assert "the pre-restore copy was removed" in warnings
+    assert "was kept at" not in warnings
+
+
+def test_a_restore_that_kept_its_copy_says_where(tmp_path: Path) -> None:
+    """The kept copy is named — the panel does not assert it blindly."""
+    from genesis_worker.utils.models import BackupReport
+    from genesis_worker.utils.state.backups import BackupState, write_backup_state
+
+    worker = _worker(tmp_path)
+    report = BackupReport(
+        kind="restore",
+        ok=False,
+        started_at="2026-11-23T14:30:00+00:00",
+        finished_at="2026-11-23T14:31:00+00:00",
+        message="restored 1 entry",
+        complete=False,
+        skipped_paths=("data/immich/installs",),
+        skipped_count=1,
+        kept_copies=("/data/immich.restore-backup-2026-11-23T14-31-00",),
+    )
+    write_backup_state(
+        worker.settings.paths.state_dir,
+        BackupState(last_report=report.to_dict()),
+    )
+
+    at = _render(worker)
+    warnings = " ".join(str(w.value) for w in at.warning)
+    assert "could not carry over 1 excluded path(s)" in warnings
+    assert "the pre-restore copy was kept at" in warnings
+    assert "data/immich.restore-backup-2026-11-23T14-31-00" in warnings
+
+
+def test_a_restore_of_an_incomplete_archive_says_so(tmp_path: Path) -> None:
+    """The archive's own gaps are what the operator must know.
+
+    Restoring an archive that recorded gaps over a readable live tree
+    fails nothing: nothing was left to carry over, and no copy was
+    kept. The warning must say that the archive was incomplete — and
+    must not claim anything about a carry-over or a kept copy.
+    """
+    from genesis_worker.utils.models import BackupReport
+    from genesis_worker.utils.state.backups import BackupState, write_backup_state
+
+    worker = _worker(tmp_path)
+    report = BackupReport(
+        kind="restore",
+        ok=True,
+        started_at="2026-11-23T14:30:00+00:00",
+        finished_at="2026-11-23T14:31:00+00:00",
+        message="restored 1 entry",
+        complete=False,
+        skipped_paths=(),
+        skipped_count=0,
+        archive_skipped_paths=("data/immich/db",),
+        archive_skipped_count=1,
+    )
+    write_backup_state(
+        worker.settings.paths.state_dir,
+        BackupState(last_report=report.to_dict()),
+    )
+
+    at = _render(worker)
+    warnings = " ".join(str(w.value) for w in at.warning)
+    assert "incomplete archive" in warnings
+    assert "1 path(s) were never archived" in warnings
+    assert "data/immich/db" in warnings
+    # Nothing failed to carry over, and no copy was kept.
+    assert "could not carry over" not in warnings
+    assert "pre-restore copy" not in warnings
