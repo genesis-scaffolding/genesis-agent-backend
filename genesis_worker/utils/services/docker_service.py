@@ -298,9 +298,16 @@ class DockerService(DeclarativeServiceBase[DockerServiceConfig]):
         that one failure mode; containers that ignore PUID/PGID may
         still write root-owned files inside the mount -- that's a
         container-side issue.
+
+        The rule is *create what is missing, never touch what exists*
+        (ADR-050 §9): an existing directory keeps its owner and mode,
+        so the ``ensure_writable_dir`` hook still decides the mode for
+        the images that need a foreign uid.
         """
         for host_path_str in self.config.extra_volumes.values():
             host_path = Path(host_path_str)
+            if host_path.exists() or host_path.is_symlink():
+                continue
             try:
                 host_path.mkdir(parents=True, exist_ok=True)
             except OSError:

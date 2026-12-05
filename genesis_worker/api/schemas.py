@@ -516,6 +516,9 @@ class BackupStatusSchema(BaseModel):
     archives: list[BackupArchiveSchema]
     last_report: dict[str, Any] | None = None
     job: BackupJobSchema | None = None
+    # The ownership audit of the scope: who owns each path, whether the
+    # worker can read it, and the command that fixes it (ADR-050 §9).
+    preflight: list[dict[str, Any]] = []
 
 
 class BackupStartRequest(BaseModel):

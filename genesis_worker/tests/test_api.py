@@ -619,7 +619,7 @@ def test_the_backup_status_shape(client: TestClient) -> None:
     r = client.get("/v1/backups")
     assert r.status_code == 200
     body = r.json()
-    assert set(body) == {"settings", "archives", "last_report", "job"}
+    assert set(body) == {"settings", "archives", "last_report", "job", "preflight"}
     assert set(body["settings"]) >= {
         "keep",
         "restart_batch",

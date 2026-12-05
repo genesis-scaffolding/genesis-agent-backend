@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import builtins
+import os
 import tarfile
 from pathlib import Path
 
+import pytest
+
+from genesis_worker.utils.backups import archive as archive_module
 from genesis_worker.utils.backups.archive import (
     MANIFEST_NAME,
     ArchiveBuildResult,
     build_archive,
     extract_archive,
+    path_glob_excluded,
+    path_glob_match,
     read_manifest,
     sha256_file,
     verify_archive,
@@ -231,3 +238,164 @@ def test_a_symlink_is_archived_as_a_symlink(tmp_path: Path) -> None:
     with tarfile.open(dest, "r:gz") as tar:
         member = tar.getmember("data/comfyui/model.safetensors")
     assert member.issym()
+
+
+# --- the ownership rules (ADR-050 §9) ---------------------------------------
+
+
+def _block_reading(monkeypatch: pytest.MonkeyPatch, blocked: Path) -> None:
+    """Make the builder's ``open`` fail for one path, whoever the reader is.
+
+    The test does not depend on the suite's uid: a permission error is
+    simulated, so it holds as root too.
+    """
+    real_open = builtins.open
+
+    def fake_open(file, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if str(file) == str(blocked):
+            raise PermissionError(13, "Permission denied", str(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(archive_module, "open", fake_open, raising=False)
+
+
+def test_an_unreadable_file_is_skipped_and_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The build does not die on a file it cannot read — it names it.
+
+    This is the failure the round-2 implementation had: the archive
+    build aborted on a root-owned ``0600`` file and the node's backup
+    was lost with it.
+    """
+    data = tmp_path / "data" / "immich"
+    data.mkdir(parents=True)
+    (data / "config.json").write_bytes(b"{}")
+    blocked = data / "trees.json"
+    blocked.write_bytes(b"{}")
+
+    _block_reading(monkeypatch, blocked)
+
+    dest, built = _build(tmp_path, [_entry(data, "data/immich")])
+
+    # The build completed and the archive is usable.
+    manifest = read_manifest(dest)
+    assert manifest["complete"] is False
+    assert manifest["schema_version"] == 2
+    skipped = manifest["skipped"]
+    assert len(skipped) == 1
+    assert skipped[0]["path"] == "data/immich/trees.json"
+    assert skipped[0]["reason"] == "permission denied"
+    assert skipped[0]["source"].endswith("trees.json")
+    # The rest of the tree is in the archive.
+    assert "data/immich/config.json" in {f.path for f in built.files}
+    assert verify_archive(dest, built.files).ok
+
+
+def test_an_unreadable_directory_is_recorded_not_dropped(tmp_path: Path) -> None:
+    """An unreadable directory must not vanish from the archive silently.
+
+    ``os.walk`` swallows the error and does not yield the directory —
+    the archive would look complete and hold no database.
+    """
+    if os.getuid() == 0:
+        pytest.skip("root reads a 0000 directory — the case needs a non-root reader")
+
+    data = tmp_path / "data" / "immich"
+    data.mkdir(parents=True)
+    (data / "config.json").write_bytes(b"{}")
+    cluster = data / "db"
+    cluster.mkdir()
+    (cluster / "PG_VERSION").write_bytes(b"16")
+    cluster.chmod(0o000)
+    try:
+        dest, built = _build(tmp_path, [_entry(data, "data/immich")])
+    finally:
+        cluster.chmod(0o700)
+
+    manifest = read_manifest(dest)
+    assert manifest["complete"] is False
+    skipped = manifest["skipped"]
+    assert [item["path"] for item in skipped] == ["data/immich/db"]
+    assert skipped[0]["reason"] == "permission denied"
+    # The rest of the tree is archived.
+    assert "data/immich/config.json" in {f.path for f in built.files}
+
+
+def test_the_path_glob_matches_a_top_level_directory() -> None:
+    """``**/cache/**`` matches ``cache/x`` — ``fnmatch`` did not."""
+    assert path_glob_match("cache/x", "**/cache/**")
+    assert path_glob_match("data/svc/cache/x", "**/cache/**")
+    assert not path_glob_match("data/svc/caches/x", "**/cache/**")
+    assert path_glob_match("app.log", "**/*.log")
+    assert path_glob_match("data/svc/app.log", "**/*.log")
+    assert not path_glob_match("app.log.bak", "**/*.log")
+    assert not path_glob_match("data/svc/app.log", "*.log")
+    # A pattern ending in ``/**`` covers the directory itself, so the
+    # subtree is pruned rather than left as an empty directory.
+    assert path_glob_excluded("cache", ("**/cache/**",))
+    assert path_glob_excluded("data/svc/cache", ("**/cache/**",))
+    assert not path_glob_excluded("caches", ("**/cache/**",))
+
+
+def test_an_excluded_directory_is_never_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pattern ending in ``/**`` prunes the directory itself.
+
+    The excluded subtree is not walked at all — the builder never opens
+    a file inside it, so a model cache full of root-owned ``0600`` files
+    cannot break the archive.
+    """
+    data = tmp_path / "data" / "immich"
+    (data / "ml-cache").mkdir(parents=True)
+    locked = data / "ml-cache" / "model.json"
+    locked.write_bytes(b"{}")
+    (data / "config.json").write_bytes(b"{}")
+
+    _block_reading(monkeypatch, locked)
+
+    dest, built = _build(
+        tmp_path,
+        [_entry(data, "data/immich")],
+        exclude_globs=("**/ml-cache/**",),
+    )
+
+    manifest = read_manifest(dest)
+    assert manifest["skipped"] == []
+    assert manifest["complete"] is True
+    with tarfile.open(dest, "r:gz") as tar:
+        names = set(tar.getnames())
+    assert not [name for name in names if "ml-cache" in name]
+    assert "data/immich/config.json" in names
+    assert "data/immich/ml-cache/model.json" not in {f.path for f in built.files}
+
+
+def test_an_unreadable_file_is_recorded_not_dropped(tmp_path: Path) -> None:
+    """A file the worker cannot read is skipped — and named.
+
+    The round-2 build died on exactly this: a root-owned ``0600`` file
+    in a container's model cache.
+    """
+    if os.getuid() == 0:
+        pytest.skip("root reads a 0000 file — the case needs a non-root reader")
+
+    data = tmp_path / "data" / "immich"
+    data.mkdir(parents=True)
+    (data / "config.json").write_bytes(b"{}")
+    locked = data / "trees.json"
+    locked.write_bytes(b"{}")
+    locked.chmod(0o000)
+    try:
+        dest, built = _build(tmp_path, [_entry(data, "data/immich")])
+    finally:
+        locked.chmod(0o600)
+
+    manifest = read_manifest(dest)
+    assert manifest["complete"] is False
+    skipped = manifest["skipped"]
+    assert [item["path"] for item in skipped] == ["data/immich/trees.json"]
+    assert skipped[0]["reason"] == "permission denied"
+    # The rest of the tree is archived.
+    assert "data/immich/config.json" in {f.path for f in built.files}
+    assert verify_archive(dest, built.files).ok

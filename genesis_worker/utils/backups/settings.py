@@ -23,8 +23,16 @@ from typing import Any
 
 # The built-in excludes. ``installs/`` holds the installed binaries
 # (reinstallable, and restoring them would roll a service back to an
-# old build); ``cache/`` and ``*.log`` are disposable.
-DEFAULT_EXCLUDE_GLOBS: tuple[str, ...] = ("**/installs/**", "**/cache/**", "**/*.log")
+# old build); ``cache/`` and ``*.log`` are disposable; ``ml-cache/`` is
+# the container's own model cache (re-downloadable, and gigabytes of
+# it). The built-ins are always applied — the operator's list is added
+# to them, never a replacement.
+DEFAULT_EXCLUDE_GLOBS: tuple[str, ...] = (
+    "**/installs/**",
+    "**/cache/**",
+    "**/*.log",
+    "**/ml-cache/**",
+)
 
 DEFAULT_KEEP = 7
 DEFAULT_RESTART_BATCH = 2
@@ -86,6 +94,21 @@ def _string_list(raw: Any, label: str) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _merged_globs(raw: Any) -> tuple[str, ...]:
+    """The built-in excludes plus the operator's, in that order.
+
+    The operator's list is additive: a scope definition that silently
+    degrades is the one thing this mechanism refuses (ADR-050 §2).
+    """
+    if raw is None:
+        return DEFAULT_EXCLUDE_GLOBS
+    out = list(DEFAULT_EXCLUDE_GLOBS)
+    for pattern in _string_list(raw, "exclude_globs"):
+        if pattern not in out:
+            out.append(pattern)
+    return tuple(out)
+
+
 def parse_scope_settings(raw: Mapping[str, Any]) -> BackupScopeSettings:
     """Build the scope settings from the sidecar's payload.
 
@@ -96,11 +119,7 @@ def parse_scope_settings(raw: Mapping[str, Any]) -> BackupScopeSettings:
     if not isinstance(services, Mapping):
         raise TypeError(f"malformed backup settings: services must be an object, got {services!r}")
     exclude_globs = raw.get("exclude_globs")
-    globs = (
-        DEFAULT_EXCLUDE_GLOBS
-        if exclude_globs is None
-        else _string_list(exclude_globs, "exclude_globs")
-    )
+    globs = _merged_globs(exclude_globs)
     include_vaults = raw.get("include_vaults", False)
     if not isinstance(include_vaults, bool):
         raise TypeError(

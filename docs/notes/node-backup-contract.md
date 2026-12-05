@@ -53,7 +53,12 @@ The whole status in one call.
       "stop_timeout_s": 30,
       "services": {"include": [], "exclude": []},
       "include_paths": [],
-      "exclude_globs": ["**/installs/**", "**/cache/**", "**/*.log"],
+      "exclude_globs": [
+        "**/installs/**",
+        "**/cache/**",
+        "**/*.log",
+        "**/ml-cache/**"
+      ],
       "include_vaults": false
     },
     "archives": [
@@ -66,17 +71,38 @@ The whole status in one call.
       }
     ],
     "last_report": {"kind": "backup", "ok": true, "message": "…"},
-    "job": null
+    "job": null,
+    "preflight": [
+      {
+        "archive_path": "data/immich",
+        "source": "/home/gentran/.local/share/genesis-worker/immich",
+        "exists": true,
+        "owner_uid": 0,
+        "owner_name": "root",
+        "mode": "0755",
+        "readable": true,
+        "writable": false,
+        "reason": "owned by root (0755) — the worker cannot write in it",
+        "remediation": "sudo chown -R \"$(id -u):$(id -g)\" /home/gentran/…/immich"
+      }
+    ]
   }
   ```
 
 - `settings` is the **effective** configuration: the env / override
-  layer's scalars plus the node-level JSON sidecar's lists.
+  layer's scalars plus the node-level JSON sidecar's lists. The
+  `exclude_globs` list is the **built-ins plus** the operator's own
+  patterns — the built-ins are always applied.
 - `archives` is every stored archive, newest first.
 - `last_report` is the previous run's report, or `null` when no run has
   happened yet.
 - `job` is the **in-flight** job, or `null`. A job left `running` by a
   crashed worker process is not reported as in flight.
+- `preflight` is the **ownership audit** of the scope: one entry per
+  scope path and per immediate subdirectory, with the owner, the mode,
+  whether the worker can read and write it, the reason when it cannot
+  and the `chown` line that fixes it. An empty `reason` means the path
+  is the worker's to read and write.
 
 ### `GET /v1/backups/archives`
 
@@ -119,6 +145,13 @@ Start a backup run.
   stopped), builds the archive, verifies every file against its digest,
   renames the archive into place, rotates the old ones, and restarts the
   services in batches of `restart_batch`.
+- **A path the worker cannot read never fails the run.** It is skipped,
+  recorded in the archive's manifest (`skipped`) and named in the
+  report's `skipped_paths` — the archive is published and the report
+  says it is incomplete (`complete: false`). The operator cannot fix a
+  foreign-owned file from the worker; the fix is a `sudo chown`, and
+  the `preflight` block of `GET /v1/backups` names the paths that need
+  it.
 - The run is reported through `GET /v1/backups/jobs/{job_id}`.
 
 ### `POST /v1/backups/restore`
@@ -153,10 +186,16 @@ Restore a stored archive.
   the aside into the restored tree. A restore therefore never leaves a
   service without its binary. The carried paths are named in the
   report's `carried_paths`.
+- **An archive that recorded skipped paths is restored with the gaps
+  named.** The report's `archive_skipped_paths` lists them and the
+  message repeats them; the UI's confirmation lists them and asks for
+  an explicit acknowledgement (the API's `confirm=true` is that
+  acknowledgement).
 - The pre-restore copies are removed when the services come back up. If
-  a restart fails, they are **kept** and the report names them — a
-  restore that breaks the node must not also destroy the state it was
-  restoring over.
+  a restart fails — or if the worker cannot remove them (a
+  root-owned directory) — they are **kept** and the report names them
+  (`kept_copies`). A restore that breaks the node must not also destroy
+  the state it was restoring over.
 - Entries the archive does not cover are left alone and reported (the
   report's `uncovered`).
 
@@ -203,7 +242,13 @@ One job's state, progress log and report.
     going. It carries `kind`, `ok`, `started_at`, `finished_at`,
     `message`, `archive_name`, `archive_path`, `size_bytes`,
     `file_count`, `verified`, `stopped_services`, `restarted_services`,
-    `failures`, `kept_copies`, `carried_paths` and `uncovered`.
+    `failures`, `kept_copies`, `carried_paths`, `uncovered`,
+    `skipped_paths`, `archive_skipped_paths`, `complete` and
+    `preflight`.
+  - `skipped_paths` are the paths that are not in the archive — the
+    build's skips plus what the preflight knew would not be readable.
+    `archive_skipped_paths` are the gaps the archive itself records.
+    `complete` is `false` when there is a gap.
 - **Response 4xx**:
   - `404` — no job with that id.
 

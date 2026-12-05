@@ -13,6 +13,12 @@ Accepted (Gen, 2026-11-29). Round 2 of the plan for task `t-6zg9rq`; the
 round-1 design — a per-service `data:` block with per-store consistency —
 was rejected at the plan gate. This ADR supersedes that design.
 
+Round 3 of the plan added the **ownership work** (§9): the worker's
+bind-mount targets are created by the worker, and the archive never dies on
+a path it cannot read. The nine gate decisions of 2026-11-29 stand
+unchanged; the scope model, the archive shape and the surfaces are the
+round-2 ones.
+
 ## Context
 
 The worker runs data-bearing services declaratively: `vaultwarden` (every
@@ -38,6 +44,45 @@ containers: the **model vault** (`<vault>/huggingface/hub`, 226 GB, shared
 fleet-wide) and the **media vault** (`<media_vault_path>`). Both are mounted
 *into* containers from outside, so neither is covered by archiving the
 service's own directories — which is the desired outcome for the model cache.
+
+### Who owns the service directories
+
+A service's data directory is not created by the worker. For the **compose**
+kind it is created by **the Docker daemon**, and the daemon creates it as
+**root**:
+
+- `ComposeService._ensure_volume_dirs()` (`utils/services/compose_service.py`)
+  walks `config.extra_volumes` — the spec's top-level `volumes:` block. The
+  shipped compose specs declare their mounts **in the compose template**, not
+  in a top-level block, so `extra_volumes` is empty and the method is a
+  no-op. (`paperless.yaml` says so in its own header.)
+- `docker compose up` then creates every missing bind-mount source as
+  `root:root 0755` — the whole missing chain, not just the leaf. Measured on
+  a node: a compose file with `- <tmp>/hostdir/sub:/data` left `<tmp>/hostdir`
+  as `root:root` and `<tmp>/hostdir/sub` as `999:root`, with a `dump.rdb`
+  inside that the host user could not even delete.
+- The container then writes into the mount as whatever uid the image runs as.
+  Every shipped image has **no `USER` directive** — `docker image inspect`
+  reports `User=[]` for `immich-server`, `immich-machine-learning`, the immich
+  postgres, `valkey/valkey`, `paperless-ngx` and `rommapp/romm` — so they all
+  start as root. The **docker** kind was fixed on 2026-09-16 (`dbd8a23`,
+  "pre-create bind-mount targets as host user before container start"); the
+  **compose** kind never was.
+
+Two consequences the backup has to live with:
+
+- a **root-owned file** the worker cannot read. The machine-learning
+  container's HuggingFace cache is written through a temporary file, so its
+  metadata lands at mode `0600` — the worker gets `EACCES` on it, and the
+  archive build dies there.
+- a **root-owned directory** the worker cannot even list. A postgres cluster
+  is `0700` and owned by the image's `postgres` uid 999 — and `os.walk`
+  swallows that error, so the directory vanishes from the archive
+  **silently**.
+
+The docker-kind services are readable in practice (their files land at
+`0644`), and the data that matters most — vaultwarden's SQLite database — is
+readable. The postgres clusters are not.
 
 ### What the worker knows about stopping and starting services
 
@@ -71,7 +116,7 @@ retirement path. Any new surface must be the UI or the API.
 
 Neither works only with named volumes — both archive whatever path they are
 pointed at, and a bind mount is a path. But neither can be dropped in as-is,
-for reasons that are structural rather than cosmetic (§9).
+for reasons that are structural rather than cosmetic (§10).
 
 ### Accepted limitations (Gen, 2026-11-23)
 
@@ -169,7 +214,7 @@ The **settings** narrow it:
 | `backup.services.include` | every enabled service | which services are archived |
 | `backup.services.exclude` | empty | services to leave out |
 | `backup.include_paths` | empty | extra paths to add (absolute) |
-| `backup.exclude_globs` | `**/installs/**`, `**/cache/**`, `**/*.log` | paths to leave out |
+| `backup.exclude_globs` | `**/installs/**`, `**/cache/**`, `**/*.log`, `**/ml-cache/**` | paths to leave out — **added to** the built-ins, never replacing them |
 | `backup.include_vaults` | `false` | add the model vault and/or the media vault (ad-hoc) |
 | `backup.keep` | `7` | how many archives to keep (rotation) |
 | `backup.restart_batch` | `2` | how many services to restart at a time |
@@ -177,7 +222,18 @@ The **settings** narrow it:
 
 The built-in excludes matter: `<data_dir>/<slug>/installs/` holds the
 installed binaries (reinstallable, and restoring them would roll the service
-back to an old build), and `cache/` and `*.log` are disposable.
+back to an old build), and `cache/` and `*.log` are disposable. `ml-cache/` is
+the container's own model cache (~2 GB per node, re-downloadable) — it is
+skipped **by name**, not by accident.
+
+The built-in excludes are **always applied**; the operator's list is *added*
+to them, never replaces them. A pattern ending in `/**` excludes the
+directory itself, so the excluded subtree is never read at all.
+
+The patterns are **path globs**: `**/` matches zero or more path segments, so
+`**/cache/**` matches `cache/x` as well as `data/svc/cache/x`. The first
+implementation used `fnmatch`, where `**/` cannot match a leading segment —
+the built-ins silently did not apply to a top-level `cache/` or `installs/`.
 
 The vaults are opt-in because they are large (the model vault is 226 GB) and
 because the model cache is shared fleet-wide — it is not this node's state.
@@ -190,25 +246,34 @@ checkbox on the trigger, not a standing configuration change.
 
 1. Take the node backup lock (`flock` on `<state_dir>/backups.lock`).
 2. Resolve the scope → the list of paths to archive.
-3. Record which services are running.
-4. Stop every running service, in reverse registration order, each with the
+3. **Preflight**: audit the scope — which entries exist, who owns them, and
+   whether the worker can read them. The findings go into the run report and
+   the UI *before* anything is stopped: "3 path(s) under `data/immich` cannot
+   be read (owned by root) and will not be archived".
+4. Record which services are running.
+5. Stop every running service, in reverse registration order, each with the
    configured grace period. A service that refuses to stop aborts the run:
    the already-stopped services are restarted and the run reports the failure.
-5. Build the archive into a temporary file in `<backup_path>` (the payload
-   plus the `manifest.json` file index with a sha256 per file).
-6. Verify: re-read the archive, confirm every file in the index is present
+6. Build the archive into a temporary file in `<backup_path>` (the payload
+   plus the `manifest.json` file index with a sha256 per file). **A path the
+   worker cannot read never fails the run**: an unreadable file is skipped,
+   an unreadable directory is recorded, and both are listed in the manifest's
+   `skipped` array and in the run report. The archive is still verified and
+   published; the report marks it **incomplete**.
+7. Verify: re-read the archive, confirm every file in the index is present
    with the recorded digest. A mismatch fails the run — the temporary file is
    removed and nothing is rotated.
-7. Rename the temporary file into place (atomic).
-8. Rotate: keep the newest `keep` archives, delete the rest. Only files
+8. Rename the temporary file into place (atomic).
+9. Rotate: keep the newest `keep` archives, delete the rest. Only files
    matching the backup name pattern are eligible (docker-volume-backup's
    pruning-prefix rule) so a hand-placed archive in the same directory
    survives.
-9. Restart the services that were running, **in batches of
-   `restart_batch`**, waiting for each batch to report ready before starting
-   the next.
-10. Write the run report (what was stopped, what was archived, the size, the
-    verification result, what was restarted, what failed).
+10. Restart the services that were running, **in batches of
+    `restart_batch`**, waiting for each batch to report ready before starting
+    the next.
+11. Write the run report (what was stopped, what was archived, the size, the
+    verification result, what was restarted, what failed, and what could not
+    be read).
 
 The archive is built with Python's `tarfile` (stdlib) — no new dependency,
 hermetic-testable, and it records uid/gid/mode.
@@ -239,6 +304,18 @@ hermetic-testable, and it records uid/gid/mode.
 The restore never overwrites silently: the UI asks for an explicit
 confirmation that names the roots and their current sizes, and the API
 requires an explicit `confirm=true`.
+
+An archive that recorded skipped paths is restored **with the gaps named**:
+the UI's confirmation lists them, the report repeats them, and the API's
+`confirm=true` is the acknowledgement. A restore never silently replaces live
+data with an archive that is missing part of it.
+
+A root-owned live directory does not stop the swap — renaming a directory
+needs write permission on its *parent*, which the worker owns — but it does
+stop two things: the **carry-over** of the excluded paths (the worker cannot
+list the aside, so the installed binaries would not come back with the
+restored tree) and the **removal** of the pre-restore copy. Both are
+reported.
 
 ### 4. The state lives beside the other node state files
 
@@ -364,7 +441,48 @@ Their retention models differ: docker-volume-backup rotates by age
 (`BACKUP_RETENTION_DAYS`), nautical by count. Gen asked for "a certain number
 of backups kept at a time", so we rotate by count and keep the age rule out.
 
-### 9. Rejected alternatives
+### 9. Ownership: the worker creates the directories, the archive never dies on one
+
+Two layers, and the guarantee they give.
+
+**Layer 1 — the archive builder.** `build_archive` catches the `OSError` a
+read can raise and records the path instead of propagating it; the walk gets
+an `onerror` handler so an unreadable **directory** is recorded instead of
+silently dropped. The manifest carries a `skipped` array (`path`, `source`,
+`reason`); the run report carries the same list and an `complete` flag; the
+UI shows them as a warning; the restore names them. The node's archive index
+(`backups.yaml`) carries the gaps of every archive it published, because the
+manifest is the archive's *last* member — reading it decompresses the whole
+archive, and no page render should pay that.
+
+**Layer 2 — the provisioning.** `ComposeService.start()` pre-creates every
+bind-mount source the **rendered** compose file declares, as the host user,
+before `docker compose up` — the same directories Docker would have created,
+created by the worker instead. The rule is *create what is missing, never
+touch what exists*: an existing directory keeps its owner and mode, so the
+`ensure_writable_dir` hook (which exists for the images that need a foreign
+uid) still decides the mode. The `docker` kind already does this
+(`dbd8a23`); the compose kind now does too.
+
+**The guarantee.**
+
+1. *No service directory is ever created by the Docker daemon.* Every
+   bind-mount target the worker provisions is created by the worker, as the
+   host user, before the container starts.
+2. *The archive never aborts because of a file's ownership or mode.* An
+   unreadable path is skipped, named in the manifest, named in the report and
+   shown in the UI.
+3. *An incomplete archive says so.* `complete: false`, the `skipped` list, and
+   a restore that names the gaps before it replaces anything.
+4. *What the mechanism does not do*: it does not read what the host user
+   cannot read. The worker runs as the desktop user; it cannot chown what it
+   does not own, and it does not escalate to root. A postgres cluster at
+   `0700 postgres:postgres` and a `0600` file written by a root container stay
+   outside the archive. The designed closure is the **helper container** (§7) —
+   a root-side `tar` of the path, folded into the archive — which this ADR
+   specifies and this task does not implement.
+
+### 10. Rejected alternatives
 
 - **Adopt docker-volume-backup as a managed companion container.** It gives
   tar + S3/WebDAV/SSH for free. Rejected: it duplicates the settings, the
@@ -387,6 +505,22 @@ of backups kept at a time", so we rotate by count and keep the age rule out.
 - **A scheduled backup in this ADR.** Rejected: the schedule is not part of
   the vision, and `POST /v1/backups` is the one request a systemd timer
   (or the orchestrator) would make later.
+- **Fail the run when a path cannot be read.** Rejected: the run would die on
+  a foreign-owned file that the operator cannot fix from the worker (the fix
+  is a `sudo chown`), and the archive would be lost with it. Skipping and
+  reporting keeps the rest of the node's data recoverable and tells the
+  operator exactly what is missing.
+- **Silently skip what cannot be read.** Rejected: that is what the first
+  implementation did, and it produced a "successful" backup with no postgres
+  cluster in it. A silent omission is a lie; the skip is recorded in the
+  manifest, the report and the UI.
+- **Run every container as the host user.** The mechanism — the `user:` line
+  plus the `puid`/`pgid` options, the `romm` spec's pattern — is the right
+  answer for an image that supports a non-root run, and it is a per-service
+  change that needs a live smoke test per image. It is not a framework
+  change: the worker cannot decide for an image whether its entrypoint
+  survives a non-root uid. Documented as the per-service recipe; not applied
+  here.
 
 ## Consequences
 
@@ -405,6 +539,11 @@ of backups kept at a time", so we rotate by count and keep the age rule out.
   survives a failed restart, and the report says where it is.
 - The archive is one file, which makes "download it", "push it to a remote"
   and "schedule it" all trivial follow-ups.
+- The node's data directories are created by the worker, as the host user, so
+  the "some services' folders are owned by root" class of problem does not
+  come back for a service provisioned from now on.
+- A backup run no longer dies on a foreign-owned file: the archive is built,
+  verified and published, and the report names what it could not read.
 
 **Negative**
 
@@ -428,6 +567,12 @@ of backups kept at a time", so we rotate by count and keep the age rule out.
 - The worker's API grows seven endpoints and a new write surface (a
   departure from ADR-033, scoped and Tailscale-gated, in the spirit of
   ADR-038).
+- The mechanism reports gaps it cannot close. A postgres cluster stays
+  outside the archive until the helper-container path (§7) is implemented, or
+  until the image is changed to run as the host user. The report says so on
+  every run, which is the point.
+- The preflight audit costs a stat/list of every scope entry — cheap, and it
+  happens before the services are stopped.
 - The compose kind's `start()` used to run `docker compose pull` on every
   start, so a stop-all / restart-all cycle re-checked the registry for
   every stack's images. The pull is now skipped when every rendered

@@ -1,8 +1,8 @@
 """The Backup section of the Settings page (ADR-050).
 
-One section, four blocks: the status, the live progress of an in-flight
-run, the settings, and the actions (back up now, download, restore,
-restore from a file).
+One section, five blocks: the status, the live progress of an in-flight
+run, the ownership preflight, the settings, and the actions (back up
+now, download, restore, restore from a file).
 
 The scalar knobs (``keep``, ``restart_batch``, the grace timeout, the
 archive location) are stored in the override file — the same store the
@@ -43,7 +43,7 @@ def _running_names(worker: Any) -> list[str]:
     return out
 
 
-def _render_status(worker: Any) -> None:
+def _render_status(worker: Any) -> dict[str, Any]:
     status = worker.backup_status()
     archives = status.get("archives") or []
     settings = status.get("settings") or {}
@@ -65,12 +65,18 @@ def _render_status(worker: Any) -> None:
                 "The last restore kept its pre-restore copies: "
                 + ", ".join(str(p) for p in last["kept_copies"])
             )
+        if last.get("complete") is False:
+            skipped = [str(p) for p in last.get("skipped_paths") or []]
+            st.warning(
+                f"The last archive is incomplete — {len(skipped)} path(s) could not be "
+                "read and were not archived: " + ", ".join(skipped[:20])
+            )
     else:
         st.caption("No backup has run yet.")
 
     if not archives:
         st.caption("No archives stored yet.")
-        return
+        return status
     rows = [
         {
             "Name": a.get("name", ""),
@@ -79,6 +85,36 @@ def _render_status(worker: Any) -> None:
             "Verified": "yes" if a.get("verified") else "no",
         }
         for a in archives
+    ]
+    st.dataframe(rows, hide_index=True, width="stretch")
+    return status
+
+
+def _render_preflight(status: dict[str, Any]) -> None:
+    """The ownership audit: which paths the worker cannot read, and the fix."""
+    findings = status.get("preflight") or []
+    existing = [f for f in findings if f.get("exists")]
+    if not existing:
+        return
+    st.subheader("Ownership preflight")
+    problems = [f for f in existing if f.get("reason")]
+    if problems:
+        st.warning(
+            f"{len(problems)} path(s) in the backup scope are not the worker's to read. "
+            "They will not be archived — the archive says so when it is built."
+        )
+        for finding in problems[:10]:
+            st.code(str(finding.get("remediation", "")), language=None)
+    rows = [
+        {
+            "Path": str(finding.get("archive_path", "")),
+            "Owner": str(finding.get("owner_name", "")),
+            "Mode": str(finding.get("mode", "")),
+            "Readable": "yes" if finding.get("readable") else "no",
+            "Writable": "yes" if finding.get("writable") else "no",
+            "Note": str(finding.get("reason", "")),
+        }
+        for finding in existing
     ]
     st.dataframe(rows, hide_index=True, width="stretch")
 
@@ -109,7 +145,11 @@ def _render_settings(worker: Any) -> None:
     include = list(settings.scope.services_include)
     exclude = list(settings.scope.services_exclude)
     include_paths = "\n".join(settings.scope.include_paths)
-    exclude_globs = "\n".join(settings.scope.exclude_globs)
+    # The sidecar holds the operator's own patterns; the built-ins are
+    # always applied on top of them.
+    raw = worker.read_backup_settings()
+    operator_globs = raw.get("exclude_globs") or []
+    exclude_globs = "\n".join(str(pattern) for pattern in operator_globs)
     paths = worker.settings.paths
 
     with st.form("backup-settings"):
@@ -158,10 +198,15 @@ def _render_settings(worker: Any) -> None:
             height=80,
         )
         st.text_area(
-            "Paths to exclude (one glob per line)",
+            "Paths to exclude (one glob per line — added to the built-ins)",
             value=exclude_globs,
             key="backup-exclude-globs",
             height=80,
+        )
+        st.caption(
+            "The built-in excludes always apply: "
+            + ", ".join(DEFAULT_EXCLUDE_GLOBS)
+            + ". Your patterns are added to them."
         )
         st.checkbox(
             "Include the model and media vaults",
@@ -286,37 +331,83 @@ def _render_actions(worker: Any) -> None:
                 "The services are stopped, the data is swapped, and they are "
                 "restarted in batches."
             )
+            gaps = worker.backup_archive_gaps(name)
+            acknowledged = True
+            if gaps:
+                st.error(
+                    f"This archive is incomplete — {len(gaps)} path(s) were never "
+                    "archived and will not come back: " + ", ".join(gaps[:20])
+                )
+                acknowledged = bool(
+                    st.checkbox(
+                        "I understand this archive is missing part of the data",
+                        key=f"backup-restore-gaps-{name}",
+                    )
+                )
             allow_other_host = st.checkbox(
                 "Allow an archive taken on another node",
                 key=f"backup-restore-other-host-{name}",
             )
             if st.button("Yes, restore this archive", key=f"backup-restore-yes-{name}"):
-                try:
-                    job_id = worker.start_restore(
-                        name, confirm=True, allow_host_mismatch=allow_other_host
-                    )
-                except Exception as exc:  # noqa: BLE001 — surface inline
-                    st.error(f"The restore could not be started: {exc}")
+                if not acknowledged:
+                    st.error("The restore needs the acknowledgement: the archive is incomplete.")
                 else:
-                    st.success(f"Restore started — job {job_id}.")
-                    st.rerun()
+                    try:
+                        job_id = worker.start_restore(
+                            name, confirm=True, allow_host_mismatch=allow_other_host
+                        )
+                    except Exception as exc:  # noqa: BLE001 — surface inline
+                        st.error(f"The restore could not be started: {exc}")
+                    else:
+                        st.success(f"Restore started — job {job_id}.")
+                        st.rerun()
 
     st.divider()
     st.subheader("Restore from a file")
     uploaded = st.file_uploader("Archive file", type=["gz"], key="backup-upload")
-    if uploaded is not None and st.button(
-        "Restore the uploaded archive", key="backup-restore-upload"
+    pending = st.session_state.get("backup-upload-name")
+    if (
+        pending is None
+        and uploaded is not None
+        and st.button("Restore the uploaded archive", key="backup-restore-upload")
     ):
         try:
             name = worker.save_uploaded_archive(
                 uploaded.getvalue(), uploaded.name or "uploaded.tar.gz"
             )
-            job_id = worker.start_restore(name, confirm=True)
         except Exception as exc:  # noqa: BLE001 — surface inline
-            st.error(f"The restore could not be started: {exc}")
+            st.error(f"The archive could not be stored: {exc}")
         else:
-            st.success(f"Restore started — job {job_id}.")
+            st.session_state["backup-upload-name"] = name
+            st.session_state["backup-upload-gaps"] = worker.backup_archive_gaps(name)
             st.rerun()
+    if pending:
+        gaps = [str(gap) for gap in st.session_state.get("backup-upload-gaps") or []]
+        acknowledged = True
+        if gaps:
+            st.error(
+                f"This archive is incomplete — {len(gaps)} path(s) were never "
+                "archived and will not come back: " + ", ".join(gaps[:20])
+            )
+            acknowledged = bool(
+                st.checkbox(
+                    "I understand this archive is missing part of the data",
+                    key="backup-upload-gaps-ack",
+                )
+            )
+        if st.button("Yes, restore the uploaded archive", key="backup-restore-upload-yes"):
+            if not acknowledged:
+                st.error("The restore needs the acknowledgement: the archive is incomplete.")
+            else:
+                try:
+                    job_id = worker.start_restore(str(pending), confirm=True)
+                except Exception as exc:  # noqa: BLE001 — surface inline
+                    st.error(f"The restore could not be started: {exc}")
+                else:
+                    st.session_state.pop("backup-upload-name", None)
+                    st.session_state.pop("backup-upload-gaps", None)
+                    st.success(f"Restore started — job {job_id}.")
+                    st.rerun()
 
 
 def _archive_bytes(worker: Any, name: str) -> bytes:
@@ -340,7 +431,7 @@ def render_backup_panel(worker: Any) -> None:
             "archives hold secrets — a downloaded archive is a credential."
         )
         try:
-            _render_status(worker)
+            status = _render_status(worker)
             _render_progress(worker)
         except (OSError, TypeError, ValueError) as exc:
             st.error(
@@ -348,6 +439,11 @@ def render_backup_panel(worker: Any) -> None:
                 "The backup settings file is probably malformed — fix it and reload."
             )
             return
+        st.divider()
+        try:
+            _render_preflight(status)
+        except (OSError, TypeError, ValueError) as exc:
+            st.error(f"The ownership preflight could not be read: {exc}")
         st.divider()
         try:
             _render_settings(worker)

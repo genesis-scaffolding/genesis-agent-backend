@@ -22,6 +22,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from ..models import BackupReport
 from ..state.backups import (
@@ -33,6 +34,7 @@ from ..state.backups import (
     write_backup_state,
 )
 from .archive import (
+    SkippedPath,
     build_archive,
     excluded_paths_under,
     extract_archive,
@@ -40,6 +42,7 @@ from .archive import (
     sha256_file,
     verify_archive,
 )
+from .preflight import audit_scope
 from .quiesce import ServiceHandle, restart_services, stop_services
 from .rotate import archive_name, rotate_archives
 from .scope import ScopeEntry
@@ -71,6 +74,9 @@ class BackupRunRequest:
     exclude_globs: Sequence[str] = ()
     hostname: str = ""
     worker_version: str = ""
+    # The ownership audit of the scope, taken before anything is
+    # stopped. Empty means "audit it here".
+    preflight: Sequence[dict[str, Any]] = ()
 
 
 @dataclass(frozen=True)
@@ -88,6 +94,9 @@ class RestoreRunRequest:
     allowed_roots: Sequence[Path] = ()
     allow_host_mismatch: bool = False
     hostname: str = ""
+    # The ownership audit of the scope, taken before anything is
+    # touched.
+    preflight: Sequence[dict[str, Any]] = ()
 
 
 def _record_run(
@@ -197,6 +206,17 @@ def _run_backup_locked(
     entries = list(request.entries)
     log(f"scope: {len(entries)} entries")
 
+    # The preflight runs before anything is stopped: it says which
+    # paths the worker cannot read, so the operator learns it from the
+    # report and not from a failed archive.
+    preflight = list(request.preflight) or [
+        audit.to_dict() for audit in audit_scope(entries, exclude_globs=request.exclude_globs)
+    ]
+    for finding in preflight:
+        reason = str(finding.get("reason", ""))
+        if reason:
+            log(f"preflight: {finding.get('archive_path', '')} — {reason}")
+
     running = _running(request.services)
     log(f"stopping {len(running)} service(s)")
     stop = stop_services(request.services, grace_s=request.stop_timeout_s)
@@ -217,6 +237,7 @@ def _run_backup_locked(
             stopped_services=stop.stopped,
             restarted_services=restart.restarted,
             failures=tuple(failures),
+            preflight=tuple(preflight),
         )
         _record_run(request.state_dir, report, None, request.backup_dir)
         return report
@@ -233,6 +254,7 @@ def _run_backup_locked(
             stopped_services=stop.stopped,
             restarted_services=restart.restarted,
             failures=tuple(failures),
+            preflight=tuple(preflight),
         )
         _record_run(request.state_dir, report, None, request.backup_dir)
         return report
@@ -269,6 +291,7 @@ def _run_backup_locked(
             stopped_services=stop.stopped,
             restarted_services=restart.restarted,
             failures=tuple(failures),
+            preflight=tuple(preflight),
         )
         _record_run(request.state_dir, report, None, request.backup_dir)
         return report
@@ -290,6 +313,7 @@ def _run_backup_locked(
             stopped_services=stop.stopped,
             restarted_services=restart.restarted,
             failures=tuple(failures),
+            preflight=tuple(preflight),
         )
         _record_run(request.state_dir, report, None, request.backup_dir)
         return report
@@ -310,6 +334,7 @@ def _run_backup_locked(
             stopped_services=stop.stopped,
             restarted_services=restart.restarted,
             failures=tuple(failures),
+            preflight=tuple(preflight),
         )
         _record_run(request.state_dir, report, None, request.backup_dir)
         return report
@@ -333,13 +358,15 @@ def _run_backup_locked(
         created_at=started,
         sha256=digest,
         verified=True,
+        skipped_paths=tuple(s.path for s in built.skipped),
     )
+    gaps = _archive_gaps(built.skipped, preflight)
     report = BackupReport(
         kind="backup",
         ok=not failures,
         started_at=started,
         finished_at=_now_iso(),
-        message=_backup_message(len(built.files), name, entries),
+        message=_backup_message(len(built.files), name, entries, gaps),
         archive_name=name,
         archive_path=str(final_path),
         size_bytes=size,
@@ -348,12 +375,35 @@ def _run_backup_locked(
         stopped_services=stop.stopped,
         restarted_services=restart.restarted,
         failures=tuple(failures),
+        skipped_paths=tuple(gaps),
+        archive_skipped_paths=tuple(s.path for s in built.skipped),
+        complete=not gaps,
+        preflight=tuple(preflight),
     )
     _record_run(request.state_dir, report, record, request.backup_dir)
     return report
 
 
-def _backup_message(file_count: int, name: str, entries: Sequence[ScopeEntry]) -> str:
+def _archive_gaps(skipped: Sequence[SkippedPath], preflight: Sequence[dict[str, Any]]) -> list[str]:
+    """The paths that are not in the archive.
+
+    The build's skips are the truth about what is missing; the
+    preflight's unreadable paths are what it knew before the run. The
+    union is what the operator is told.
+    """
+    gaps = {str(item.path) for item in skipped}
+    for finding in preflight:
+        if not finding.get("readable", True):
+            gaps.add(str(finding.get("archive_path", "")))
+    return sorted(path for path in gaps if path)
+
+
+def _backup_message(
+    file_count: int,
+    name: str,
+    entries: Sequence[ScopeEntry],
+    gaps: Sequence[str] = (),
+) -> str:
     """The report's one-liner — it names the extras the archive carries."""
     message = f"{file_count} file(s) archived in {name}"
     extras = [e.label for e in entries if e.kind == "extra"]
@@ -361,6 +411,11 @@ def _backup_message(file_count: int, name: str, entries: Sequence[ScopeEntry]) -
         message += (
             f"; {len(extras)} extra path(s) included ({', '.join(extras)}) — "
             "restoring the archive replaces their content too"
+        )
+    if gaps:
+        message += (
+            f"; {len(gaps)} path(s) could not be read and were not archived — "
+            "the archive is incomplete"
         )
     return message
 
@@ -513,11 +568,16 @@ def _run_restore_locked(
     # from the live tree during the swap, so the installed binaries (the
     # ``**/installs/**`` exclusion) survive the restore.
     exclude_globs = [str(g) for g in (manifest.get("exclude_globs") or [])]
+    # The gaps the archive records: the paths the backup could not read.
+    # They are named in the report — a restore never silently replaces
+    # live data with an archive that is missing part of it.
+    archive_gaps = _manifest_gaps(manifest)
 
     asides: list[Path] = []
     swapped: list[str] = []
     uncovered: list[str] = []
     carried: list[str] = []
+    unreadable: list[str] = []
     for entry in scope_entries:
         extracted = scratch / entry.archive_path
         if not extracted.exists():
@@ -545,12 +605,26 @@ def _run_restore_locked(
                     pass
             continue
         swapped.append(entry.archive_path)
-        carried.extend(_carry_over_excluded(aside, entry.source, entry.archive_path, exclude_globs))
+        carried.extend(
+            _carry_over_excluded(
+                aside,
+                entry.source,
+                entry.archive_path,
+                exclude_globs,
+                on_skip=lambda relative, reason, path=entry.archive_path: unreadable.append(
+                    f"{path}/{relative}".rstrip("/")
+                ),
+            )
+        )
 
     if uncovered:
         log(f"{len(uncovered)} archive entries had no live counterpart — left alone")
     if carried:
         log(f"carried over {len(carried)} path(s) the archive excluded")
+    if archive_gaps:
+        log(f"the archive is missing {len(archive_gaps)} path(s) — they will not come back")
+    if unreadable:
+        log(f"{len(unreadable)} excluded path(s) could not be carried over — not readable")
 
     log(f"restarting {len(running)} service(s)")
     restart = restart_services(running, batch_size=request.restart_batch)
@@ -569,7 +643,10 @@ def _run_restore_locked(
                 else:
                     aside.unlink(missing_ok=True)
             except OSError as exc:
+                # The copy could not be removed (the worker cannot write
+                # in it): it stays on disk, and the report names it.
                 failures.append(f"{aside}: {exc}")
+                kept.append(str(aside))
 
     shutil.rmtree(scratch, ignore_errors=True)
 
@@ -589,6 +666,15 @@ def _run_restore_locked(
             "the restore finished with problems — the pre-restore copies were kept at: "
             + ", ".join(kept)
         )
+    # The gaps are named whatever else happened: the archive is missing
+    # these paths and they do not come back.
+    if archive_gaps:
+        message += (
+            f"; the archive is missing {len(archive_gaps)} path(s) — they were never "
+            "archived: " + ", ".join(archive_gaps)
+        )
+    if unreadable:
+        message += f"; {len(unreadable)} excluded path(s) could not be carried over — not readable"
     report = BackupReport(
         kind="restore",
         ok=ok,
@@ -604,9 +690,29 @@ def _run_restore_locked(
         kept_copies=tuple(kept),
         carried_paths=tuple(carried),
         uncovered=tuple(uncovered),
+        skipped_paths=tuple(unreadable),
+        archive_skipped_paths=tuple(archive_gaps),
+        complete=not archive_gaps and not unreadable,
+        preflight=tuple(request.preflight),
     )
     _record_run(request.state_dir, report, None, request.backup_dir)
     return report
+
+
+def _manifest_gaps(manifest: dict[str, Any]) -> list[str]:
+    """The paths an archive records as skipped — its gaps."""
+    raw = manifest.get("skipped")
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if isinstance(item, dict):
+            path = str(item.get("path", ""))
+        else:
+            path = str(item)
+        if path:
+            out.append(path)
+    return out
 
 
 def _failed_restore(
@@ -634,6 +740,8 @@ def _carry_over_excluded(
     live: Path,
     archive_path: str,
     exclude_globs: Sequence[str],
+    *,
+    on_skip: Callable[[str, str], None] | None = None,
 ) -> list[str]:
     """Move the paths the archive excluded from the aside copy into the live tree.
 
@@ -642,11 +750,15 @@ def _carry_over_excluded(
     it, so the live tree's copy is carried over instead of being
     dropped with the aside. Without this a restore would leave a uv
     service with no binary at all.
+
+    An aside the worker cannot read is reported through ``on_skip``:
+    the excluded paths in it are not carried over, and the loss must not
+    be silent.
     """
     if not exclude_globs:
         return []
     carried: list[str] = []
-    for rel, is_dir in excluded_paths_under(aside, archive_path, exclude_globs):
+    for rel, is_dir in excluded_paths_under(aside, archive_path, exclude_globs, on_skip=on_skip):
         source = aside / rel
         target = live / rel
         if not source.exists() and not source.is_symlink():

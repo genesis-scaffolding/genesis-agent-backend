@@ -831,6 +831,22 @@ class GenesisWorker:
         out.sort(key=lambda a: (is_managed_archive(a.name), a.name), reverse=True)
         return out
 
+    def backup_preflight(self, *, include_vaults: bool | None = None) -> list[dict[str, Any]]:
+        """The ownership audit of the scope: who owns it, what the worker can read.
+
+        The paths the Docker daemon created as root are named here,
+        with the command that fixes them — before a run, not after a
+        failed one.
+        """
+        from .utils.backups.preflight import audit_scope
+
+        settings = self.backup_settings()
+        entries = self.backup_scope(include_vaults=include_vaults)
+        return [
+            audit.to_dict()
+            for audit in audit_scope(entries, exclude_globs=settings.scope.exclude_globs)
+        ]
+
     def backup_status(self) -> dict[str, Any]:
         """The whole status: the settings, the archives, the last report, the in-flight job."""
         state = read_backup_state(self._settings.paths.state_dir)
@@ -840,6 +856,7 @@ class GenesisWorker:
             "archives": [archive.to_dict() for archive in self.backup_archives()],
             "last_report": state.last_report or None,
             "job": in_flight[0].to_dict() if in_flight else None,
+            "preflight": self.backup_preflight(),
         }
 
     def backup_job(self, job_id: str) -> BackupJobView | None:
@@ -867,6 +884,10 @@ class GenesisWorker:
         state_dir = self._settings.paths.state_dir
         services = self._backup_handles()
         hostname = socket.gethostname()
+        # The preflight is taken here, before the run starts: the
+        # operator learns which paths the worker cannot read from the
+        # job's log and the run's report.
+        preflight = self.backup_preflight(include_vaults=include_vaults)
 
         def work(context: JobContext) -> Any:
             request = BackupRunRequest(
@@ -880,6 +901,7 @@ class GenesisWorker:
                 exclude_globs=settings.scope.exclude_globs,
                 hostname=hostname,
                 worker_version=_worker_version(),
+                preflight=preflight,
             )
             return run_backup(
                 request,
@@ -925,6 +947,11 @@ class GenesisWorker:
             for entry in self.backup_scope(include_vaults=True)
             if entry.kind == "extra"
         )
+        # The preflight names the live paths the worker cannot replace
+        # before anything is touched: a restore over a root-owned
+        # directory leaves the pre-restore copy behind and does not
+        # carry the excluded paths over.
+        preflight = self.backup_preflight()
 
         def work(context: JobContext) -> Any:
             request = RestoreRunRequest(
@@ -937,6 +964,7 @@ class GenesisWorker:
                 allowed_roots=allowed_roots,
                 allow_host_mismatch=allow_host_mismatch,
                 hostname=hostname,
+                preflight=preflight,
             )
             return run_restore(
                 request,
@@ -954,6 +982,35 @@ class GenesisWorker:
                 path that escapes the backup directory is refused too).
         """
         return self._resolve_archive(archive_name)
+
+    def backup_archive_gaps(self, archive_name: str) -> list[str]:
+        """The paths an archive does not hold — its gaps.
+
+        The index carries the gaps of every archive this worker built.
+        An archive that came from elsewhere has no record, so its
+        manifest is read — the manifest is the archive's last member,
+        and reading it decompresses the whole archive. That is why the
+        gaps are kept in the index.
+        """
+        state = read_backup_state(self._settings.paths.state_dir)
+        for record in state.archives:
+            if record.name == archive_name:
+                return list(record.skipped_paths)
+        from .utils.backups.archive import read_manifest
+
+        try:
+            manifest = read_manifest(self._resolve_archive(archive_name))
+        except (OSError, TypeError, ValueError):
+            return []
+        raw = manifest.get("skipped")
+        if not isinstance(raw, list):
+            return []
+        out: list[str] = []
+        for item in raw:
+            path = str(item.get("path", "")) if isinstance(item, dict) else str(item)
+            if path:
+                out.append(path)
+        return out
 
     def save_uploaded_archive(self, payload: bytes, filename: str) -> str:
         """Write an uploaded archive into the backup directory.

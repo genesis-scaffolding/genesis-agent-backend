@@ -119,6 +119,17 @@ class BackupReport:
     carried_paths: tuple[str, ...] = ()
     # The archive entries that had no live counterpart — left alone.
     uncovered: tuple[str, ...] = ()
+    # The paths that are not in the archive: the build's skips plus what
+    # the preflight knew would not be readable.
+    skipped_paths: tuple[str, ...] = ()
+    # The gaps the archive itself records. A restore reads them from the
+    # archive's manifest — the paths that were never archived.
+    archive_skipped_paths: tuple[str, ...] = ()
+    # Whether the archive (or the restore) is whole — no gap at all.
+    complete: bool = True
+    # The ownership audit of the scope, taken before anything was
+    # stopped.
+    preflight: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -138,10 +149,20 @@ class BackupReport:
             "kept_copies": list(self.kept_copies),
             "carried_paths": list(self.carried_paths),
             "uncovered": list(self.uncovered),
+            "skipped_paths": list(self.skipped_paths),
+            "archive_skipped_paths": list(self.archive_skipped_paths),
+            "complete": self.complete,
+            "preflight": [dict(finding) for finding in self.preflight],
         }
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> BackupReport:
+        preflight_raw = raw.get("preflight")
+        preflight: list[dict[str, Any]] = []
+        if isinstance(preflight_raw, list):
+            for finding in preflight_raw:
+                if isinstance(finding, dict):
+                    preflight.append(finding)
         return cls(
             kind=str(raw.get("kind", "")),
             ok=bool(raw.get("ok", False)),
@@ -159,6 +180,10 @@ class BackupReport:
             kept_copies=tuple(str(s) for s in raw.get("kept_copies", []) or []),
             carried_paths=tuple(str(s) for s in raw.get("carried_paths", []) or []),
             uncovered=tuple(str(s) for s in raw.get("uncovered", []) or []),
+            skipped_paths=tuple(str(s) for s in raw.get("skipped_paths", []) or []),
+            archive_skipped_paths=tuple(str(s) for s in raw.get("archive_skipped_paths", []) or []),
+            complete=bool(raw.get("complete", True)),
+            preflight=tuple(preflight),
         )
 
 

@@ -63,9 +63,9 @@ def test_the_archive_table_lists_the_stored_archives(tmp_path: Path) -> None:
     (backup_dir / "backup-2026-11-23T14-30-00.tar.gz").write_bytes(b"payload")
 
     at = _render(worker)
-    assert len(at.dataframe) == 1
-    rows = at.dataframe[0].value
-    assert "backup-2026-11-23T14-30-00.tar.gz" in rows["Name"].tolist()
+    tables = [frame.value for frame in at.dataframe if "Name" in frame.value]
+    assert len(tables) == 1
+    assert "backup-2026-11-23T14-30-00.tar.gz" in tables[0]["Name"].tolist()
 
 
 def test_the_backup_warning_names_the_services_that_will_be_stopped(
@@ -173,3 +173,85 @@ def test_the_archive_location_can_be_cleared(tmp_path: Path) -> None:
     at.run()
 
     assert worker.backup_path() == tmp_path / "data" / "backups"
+
+
+def _archive_with_gaps(path: Path, gaps: list[str]) -> None:
+    """A minimal archive whose manifest records the paths it could not read."""
+    import io
+    import json
+    import tarfile
+
+    manifest = {
+        "schema_version": 2,
+        "complete": False,
+        "skipped": [{"path": gap, "source": gap, "reason": "permission denied"} for gap in gaps],
+        "scope": [],
+        "files": [],
+    }
+    raw = json.dumps(manifest).encode()
+    with tarfile.open(path, "w:gz") as tar:
+        info = tarfile.TarInfo("manifest.json")
+        info.size = len(raw)
+        tar.addfile(info, io.BytesIO(raw))
+
+
+def test_the_preflight_table_names_the_paths_the_worker_cannot_read(tmp_path: Path) -> None:
+    """The ownership audit is on the page, with the command that fixes it."""
+    worker = _worker(tmp_path)
+    data_dir = worker.settings.paths.data_dir / "cptr"
+    data_dir.mkdir(parents=True)
+    data_dir.chmod(0o000)
+    try:
+        at = _render(worker)
+    finally:
+        data_dir.chmod(0o700)
+
+    warnings = " ".join(str(w.value) for w in at.warning)
+    assert "not the worker's to read" in warnings
+    tables = [frame.value for frame in at.dataframe if "Path" in frame.value]
+    assert tables, "the ownership table is missing"
+    assert "data/cptr" in tables[0]["Path"].tolist()
+
+
+def test_the_restore_confirmation_names_the_gaps_the_archive_records(tmp_path: Path) -> None:
+    """An incomplete archive is restored behind an explicit acknowledgement."""
+    worker = _worker(tmp_path)
+    backup_dir = worker.backup_path()
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    name = "backup-2026-11-23T14-30-00.tar.gz"
+    _archive_with_gaps(backup_dir / name, ["data/immich/db"])
+
+    at = _render(worker)
+    at.button(key=f"backup-restore-{name}").click()
+    at.run()
+
+    errors = " ".join(str(e.value) for e in at.error)
+    assert "data/immich/db" in errors
+    labels = {str(c.label) for c in at.checkbox}
+    assert "I understand this archive is missing part of the data" in labels
+
+
+def test_an_incomplete_last_run_is_called_out(tmp_path: Path) -> None:
+    """The status block says the last archive was not whole."""
+    from genesis_worker.utils.models import BackupReport
+    from genesis_worker.utils.state.backups import BackupState, write_backup_state
+
+    worker = _worker(tmp_path)
+    report = BackupReport(
+        kind="backup",
+        ok=True,
+        started_at="2026-11-23T14:30:00+00:00",
+        finished_at="2026-11-23T14:31:00+00:00",
+        message="3 file(s) archived",
+        complete=False,
+        skipped_paths=("data/immich/db",),
+    )
+    write_backup_state(
+        worker.settings.paths.state_dir,
+        BackupState(last_report=report.to_dict()),
+    )
+
+    at = _render(worker)
+    warnings = " ".join(str(w.value) for w in at.warning)
+    assert "incomplete" in warnings
+    assert "data/immich/db" in warnings

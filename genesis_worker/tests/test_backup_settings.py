@@ -99,7 +99,7 @@ def test_env_overrides_and_the_sidecar_combine(tmp_path: Path) -> None:
     worker.write_backup_settings(
         {
             "services": {"include": ["vaultwarden"]},
-            "exclude_globs": ["**/cache/**"],
+            "exclude_globs": ["**/tmp/**"],
         }
     )
 
@@ -108,7 +108,11 @@ def test_env_overrides_and_the_sidecar_combine(tmp_path: Path) -> None:
     assert settings.restart_batch == 3
     assert settings.stop_timeout_s == 45
     assert settings.scope.services_include == ("vaultwarden",)
-    assert settings.scope.exclude_globs == ("**/cache/**",)
+    # The operator's pattern is *added to* the built-ins — a scope
+    # definition that silently degrades is what this refuses.
+    assert "**/tmp/**" in settings.scope.exclude_globs
+    for builtin in DEFAULT_EXCLUDE_GLOBS:
+        assert builtin in settings.scope.exclude_globs
 
 
 def test_scalar_knobs_round_trip_through_user_overrides(tmp_path: Path) -> None:
@@ -157,3 +161,30 @@ def test_the_archive_location_override_still_works(tmp_path: Path) -> None:
     worker.write_user_overrides({"GENESIS_PATHS__BACKUP_PATH": str(tmp_path / "archives")})
     worker.refresh_config()
     assert worker.backup_path() == tmp_path / "archives"
+
+
+def test_the_built_in_excludes_are_always_applied() -> None:
+    """The operator's list is added to the built-ins, never a replacement.
+
+    A scope definition that silently degrades is the one thing this
+    mechanism refuses (ADR-050 §2).
+    """
+    assert "**/ml-cache/**" in DEFAULT_EXCLUDE_GLOBS
+    settings = parse_scope_settings({"exclude_globs": ["**/tmp/**"]})
+    assert "**/tmp/**" in settings.exclude_globs
+    for builtin in DEFAULT_EXCLUDE_GLOBS:
+        assert builtin in settings.exclude_globs
+
+
+def test_the_sidecar_cannot_drop_a_built_in_exclude() -> None:
+    """Even a sidecar that names the built-ins itself keeps them all."""
+    settings = parse_scope_settings({"exclude_globs": ["**/cache/**"]})
+    for builtin in DEFAULT_EXCLUDE_GLOBS:
+        assert builtin in settings.exclude_globs
+    # No duplicates.
+    assert len(settings.exclude_globs) == len(set(settings.exclude_globs))
+
+
+def test_the_sidecar_without_an_exclude_list_keeps_the_defaults() -> None:
+    settings = parse_scope_settings({})
+    assert settings.exclude_globs == DEFAULT_EXCLUDE_GLOBS

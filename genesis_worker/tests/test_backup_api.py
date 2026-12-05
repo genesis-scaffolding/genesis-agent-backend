@@ -249,3 +249,104 @@ def test_a_corrupt_settings_file_is_a_500_with_a_detail(
     # The archive list does not read the scope definition — it stays up.
     r = client.get("/v1/backups/archives")
     assert r.status_code == 200
+
+
+# --- GET /v1/backups — the preflight -----------------------------------------
+
+
+def test_the_status_carries_the_preflight(client: TestClient, worker: GenesisWorker) -> None:
+    r = client.get("/v1/backups")
+    assert r.status_code == 200
+    findings = r.json()["preflight"]
+    assert isinstance(findings, list)
+    for finding in findings:
+        assert set(finding) >= {
+            "archive_path",
+            "source",
+            "exists",
+            "owner_uid",
+            "owner_name",
+            "mode",
+            "readable",
+            "writable",
+            "reason",
+            "remediation",
+        }
+
+
+def test_the_preflight_names_a_path_the_worker_cannot_read(
+    client: TestClient, worker: GenesisWorker
+) -> None:
+    """The audit says which path is the problem — and what to run about it."""
+    data_dir = worker.settings.paths.data_dir / "cptr"
+    data_dir.mkdir(parents=True)
+    data_dir.chmod(0o000)
+    try:
+        r = client.get("/v1/backups")
+    finally:
+        data_dir.chmod(0o700)
+
+    assert r.status_code == 200
+    findings = r.json()["preflight"]
+    finding = next(f for f in findings if f["archive_path"] == "data/cptr")
+    assert finding["readable"] is False
+    assert finding["mode"] == "0000"
+    assert "not readable by the worker" in finding["reason"]
+    assert finding["remediation"].startswith('sudo chown -R "$(id -u):$(id -g)" ')
+
+
+# --- the archive's gaps ------------------------------------------------------
+
+
+def test_the_archive_gaps_come_from_the_index(client: TestClient, worker: GenesisWorker) -> None:
+    """The gaps of a stored archive are read from the index, not the archive."""
+    from genesis_worker.utils.state.backups import (
+        BackupArchiveRecord,
+        BackupState,
+        write_backup_state,
+    )
+
+    name = "backup-2026-11-23T14-30-00.tar.gz"
+    _archive(worker, name)
+    write_backup_state(
+        worker.settings.paths.state_dir,
+        BackupState(
+            archives=(
+                BackupArchiveRecord(
+                    name=name,
+                    size_bytes=10,
+                    created_at="2026-11-23T14:30:00+00:00",
+                    skipped_paths=("data/immich/db",),
+                ),
+            )
+        ),
+    )
+
+    assert worker.backup_archive_gaps(name) == ["data/immich/db"]
+
+
+def test_the_gaps_of_a_foreign_archive_come_from_its_manifest(
+    client: TestClient, worker: GenesisWorker
+) -> None:
+    """An archive the worker did not build has no record — its manifest is read."""
+    import io
+    import json
+    import tarfile
+
+    name = "uploaded.tar.gz"
+    archive = worker.backup_path()
+    archive.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "schema_version": 2,
+        "complete": False,
+        "skipped": [{"path": "data/paperless/db", "source": "x", "reason": "permission denied"}],
+        "scope": [],
+        "files": [],
+    }
+    raw = json.dumps(manifest).encode()
+    with tarfile.open(archive / name, "w:gz") as tar:
+        info = tarfile.TarInfo("manifest.json")
+        info.size = len(raw)
+        tar.addfile(info, io.BytesIO(raw))
+
+    assert worker.backup_archive_gaps(name) == ["data/paperless/db"]

@@ -134,3 +134,23 @@ def test_the_index_file_is_not_world_readable(tmp_path: Path) -> None:
     mode = backups_state_path(state_dir).stat().st_mode
     assert not mode & 0o077, oct(mode)
     assert os.getpid() > 0
+
+
+def test_the_record_carries_the_archive_gaps(tmp_path: Path) -> None:
+    """The gaps of an archive are in the index.
+
+    The manifest is the archive's last member — reading it means
+    decompressing the whole archive, which no page render should pay
+    for. The index carries the gaps instead.
+    """
+    state_dir = tmp_path / "state"
+    record = BackupArchiveRecord(
+        name="backup-2026-11-23T14-30-00.tar.gz",
+        size_bytes=10,
+        created_at="2026-11-23T14:30:00+00:00",
+        skipped_paths=("data/immich/db",),
+    )
+    write_backup_state(state_dir, BackupState(archives=(record,)))
+
+    stored = read_backup_state(state_dir).archives[0]
+    assert stored.skipped_paths == ("data/immich/db",)

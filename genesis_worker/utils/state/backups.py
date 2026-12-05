@@ -57,6 +57,11 @@ class BackupArchiveRecord:
     created_at: str
     sha256: str | None = None
     verified: bool = False
+    # The paths the archive could not capture. The manifest carries the
+    # full list, but the manifest is the archive's last member — reading
+    # it means decompressing the whole archive, which no page render
+    # should pay for.
+    skipped_paths: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -65,6 +70,7 @@ class BackupArchiveRecord:
             "created_at": self.created_at,
             "sha256": self.sha256,
             "verified": self.verified,
+            "skipped_paths": list(self.skipped_paths),
         }
 
     @classmethod
@@ -75,6 +81,7 @@ class BackupArchiveRecord:
             created_at=str(raw.get("created_at", "")),
             sha256=raw.get("sha256"),
             verified=bool(raw.get("verified", False)),
+            skipped_paths=tuple(str(s) for s in raw.get("skipped_paths", []) or []),
         )
 
 

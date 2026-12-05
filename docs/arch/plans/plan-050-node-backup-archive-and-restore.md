@@ -8,13 +8,24 @@ branch `se/t-6zg9rq-app-data-backup`, from `origin/main` @ `4eee079`, synced for
 **Contract:** `docs/notes/node-backup-contract.md`
 **Status:** implemented — the plan below is the execution reference for ADR-050.
 
-This is round 2. Round 1 (`j-rc3i2v`) was rejected at the gate in its entirety: its
+This is round 3. Round 1 (`j-rc3i2v`) was rejected at the gate in its entirety: its
 per-service `data:` block in the declarative spec, its per-store consistency
 (`sqlite .backup`, `pg_dump`) and its toolkit `gen backup` CLI are all gone. The
 round-1 ADR was deleted; this ADR and this plan replace it. The toolkit gets **no
 changes** in this task — the round-1 CLI workstream was dropped with the CLI
 retirement (t-6frelr), and the orchestrator's future consumer is a separate task
 (toolkit ADR-022) that will read the frozen contract above.
+
+Round 2 was implemented (commits `371a3b2`, `763dc64`) and **rejected at the PR
+gate** on Gen's dev box: the run failed with
+
+```
+the archive could not be built: [Errno 13] Permission denied:
+'…/immich/ml-cache/clip/…/trees/8552324565….json'
+```
+
+Round 3 modifies the round-2 code — nothing is thrown away. §7 below is the
+round-3 work: the ownership investigation, the changes it drove, and the tests.
 
 ---
 
@@ -262,3 +273,93 @@ untouched, and the shipped specs are unchanged.
   agent-sandbox task will need it.
 - The **orchestrator's cluster-wide trigger** is a separate task (toolkit
   ADR-022) that consumes `docs/notes/node-backup-contract.md`.
+
+## 7. Round 3 — the ownership work
+
+### 7.1 What the investigation found
+
+**The Docker daemon creates the service directories, as root.** The compose
+kind's `_ensure_volume_dirs()` walks `config.extra_volumes` — the spec's
+top-level `volumes:` block. The shipped compose specs declare their mounts
+*in the compose template*, so `extra_volumes` is empty and the method is a
+no-op. `docker compose up` then creates every missing bind-mount source as
+`root:root 0755` — the whole missing chain, not just the leaf. The **docker**
+kind was fixed on 2026-09-16 (`dbd8a23`); the **compose** kind never was.
+
+**Every shipped image runs as root** (`docker image inspect` → `User=[]` for
+immich-server, immich-machine-learning, the immich postgres, valkey,
+paperless-ngx and romm). Two consequences:
+
+- a root-owned **file** the worker cannot read — the machine-learning
+  container's HuggingFace cache is written through a temporary file, so its
+  metadata lands at mode `0600` and the archive build died there;
+- a root-owned **directory** the worker cannot even list — a postgres cluster
+  is `0700` and owned by the image's `postgres` uid 999. `os.walk` swallows
+  that error, so the directory vanished from the archive **silently**: the
+  round-2 "successful" backup of that node held no database at all.
+
+**The exclusion rules did not apply.** The matcher was `fnmatch`, where
+`**/cache/**` cannot match a leading segment — the built-ins never applied to
+a top-level `cache/`, `installs/` or `ml-cache/`. And the sidecar's
+`exclude_globs` *replaced* the defaults, so one operator pattern silently
+dropped all three.
+
+### 7.2 The changes
+
+| Area | Path | Change |
+|---|---|---|
+| Archive | `utils/backups/archive.py` | an unreadable file or directory is **skipped and recorded** (`SkippedPath`), never fatal; the walk gets an `onerror` handler; the manifest gains `skipped` + `complete` (`MANIFEST_SCHEMA_VERSION` → 2); the exclusion matcher becomes a **path glob** (`**/` = zero or more segments) and is one function (`path_glob_excluded`) used by the walk, the builder, the carry-over and the preflight |
+| Settings | `utils/backups/settings.py` | `**/ml-cache/**` joins the built-ins; the sidecar's list is **added to** them, never a replacement |
+| Preflight | `utils/backups/preflight.py` | **new** — `ScopeAudit`, `audit_scope()`: who owns each scope path, whether the worker can read and write it, and the `chown` line that fixes it |
+| Runner | `utils/backups/runner.py` | the preflight step (before the services are stopped); the report's `skipped_paths` / `complete` / `archive_skipped_paths` / `preflight`; the restore names the archive's gaps and the paths it could not carry over |
+| Report model | `utils/models.py` | `BackupReport.skipped_paths`, `.complete`, `.archive_skipped_paths`, `.preflight` |
+| State | `utils/state/backups.py` | the archive record carries the archive's gaps — the manifest is the archive's *last* member, and reading it decompresses the whole archive |
+| Facade | `facade.py` | `backup_preflight()`; `backup_archive_gaps()`; the preflight in `start_backup()` and in `start_restore()` |
+| API | `api/schemas.py`, `api/routes/backups.py` | the `preflight` block on `GET /v1/backups` (a field, not an endpoint) |
+| UI | `ui/_backup_panel.py` | the ownership table; the "incomplete" warning; the restore's gap list behind an explicit acknowledgement; the exclude box now says *added to* the built-ins |
+| Service | `utils/services/compose_service.py` | **the provisioning fix** — the rendered compose file's bind-mount sources are pre-created as the host user, before `docker compose up` |
+| Service | `utils/services/docker_service.py` | the same rule: create what is missing, never touch what exists |
+| Docs | `docs/notes/node-backup-contract.md`, `README.md` | the new `preflight` block, the report's new fields, the ownership guarantee |
+
+**No declarative spec changes.** `test_declarative_specs.py` stays green
+untouched, and the shipped specs are unchanged.
+
+### 7.3 The guarantee
+
+1. *No service directory is ever created by the Docker daemon* — the worker
+   creates every bind-mount target it provisions, as the host user.
+2. *The archive never aborts because of a file's ownership or mode* — an
+   unreadable path is skipped, named in the manifest, named in the report and
+   shown in the UI.
+3. *An incomplete archive says so* — `complete: false`, the `skipped` list, and
+   a restore that names the gaps before it replaces anything.
+4. *What it does not do*: it does not read what the host user cannot read.
+   The worker runs as the desktop user; it cannot chown what it does not own
+   and it does not escalate to root. A postgres cluster at `0700` stays
+   outside the archive and is reported on every run. The designed closure is
+   the helper container (ADR-050 §7) — specified, not implemented.
+
+### 7.4 The tests
+
+| Test | What it proves |
+|---|---|
+| `test_backup_archive.py` | an unreadable file is skipped and recorded (uid-independent: the `open` is stubbed); an unreadable directory is recorded, not dropped; the path glob matches a top-level directory; an excluded directory is never read at all |
+| `test_backup_preflight.py` | the audit names the owner, the mode and the `chown` line; a readable path audits clean; an excluded path is not audited |
+| `test_backup_runner.py` | a run over an unreadable file completes: `ok`, `complete: false`, the gaps listed, the services restarted |
+| `test_backup_restore.py` | the restore names the gaps the archive records; a live path the worker cannot read is still swapped, and the excluded paths that could not be carried over and the copy that could not be removed are both reported |
+| `test_backup_settings.py` / `test_backup_scope.py` | the built-ins always apply; the sidecar's list is additive; `**/ml-cache/**` is in the defaults |
+| `test_compose_bind_mount_dirs.py` | the bind-mount targets exist before `docker compose up`, as the host user; an existing directory keeps its owner and mode; a named volume, a relative source and a `${…}` source are skipped; nothing outside the declared mounts is touched |
+| `test_compose_install_flow.py` | the install flow still works with the pre-creation in place |
+| `test_declarative_specs.py` (**unchanged**) | the twenty shipped specs still load — round 3 changes no spec |
+
+### 7.5 Deferred on purpose
+
+- **The helper-container capture** of the postgres clusters (ADR-050 §7): it
+  runs a container as root, it needs an image with `tar` on the node, and it
+  makes the archive builder stream. The data at risk is the *index*
+  (rebuildable); the irreplaceable data is already covered. The gap is
+  reported on every run.
+- **The per-image `user:` recipe** (`user: "$options.puid:$options.pgid"`,
+  the romm pattern): it needs a live smoke test per image, and the failure
+  mode is a broken service. It is a per-service follow-up, not a framework
+  change.

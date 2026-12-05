@@ -52,7 +52,7 @@ def _archives(worker: GenesisWorker) -> list[BackupArchiveSchema]:
 
 @router.get("/backups", response_model=BackupStatusSchema)
 def backup_status(worker: WorkerDep) -> BackupStatusSchema:
-    """The settings, the archives, the last report and the in-flight job.
+    """The settings, the archives, the last report, the in-flight job and the preflight.
 
     Errors:
         500 — the node's backup settings file is malformed.
@@ -65,11 +65,13 @@ def backup_status(worker: WorkerDep) -> BackupStatusSchema:
             detail=f"the node's backup settings could not be read: {exc}",
         ) from exc
     job = status.get("job")
+    preflight = status.get("preflight")
     return BackupStatusSchema(
         settings=status["settings"],
         archives=_archives(worker),
         last_report=status.get("last_report"),
         job=BackupJobSchema.from_view(job) if isinstance(job, dict) else None,
+        preflight=preflight if isinstance(preflight, list) else [],
     )
 
 

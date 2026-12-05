@@ -24,24 +24,36 @@ relative path, its size and its sha256.
 The archive's *own* sha256 cannot live inside the archive (it is the
 digest of the file that holds it), so it is computed after the file is
 closed and recorded in the state index and the run report.
+
+A path the worker cannot read never fails the build: it is skipped,
+recorded in the manifest's ``skipped`` array and reported by the run.
+A backup that silently drops a directory is worse than no backup at
+all — it looks like a success.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
+import re
 import tarfile
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from .scope import ScopeEntry
 
 MANIFEST_NAME = "manifest.json"
-MANIFEST_SCHEMA_VERSION = 1
+MANIFEST_SCHEMA_VERSION = 2
 _CHUNK = 1024 * 1024
+
+
+class ArchiveBuildError(RuntimeError):
+    """The archive could not be written — the member is half-written."""
 
 
 @dataclass(frozen=True)
@@ -57,6 +69,20 @@ class ArchiveFile:
 
 
 @dataclass(frozen=True)
+class SkippedPath:
+    """A path the worker could not read, and therefore did not archive."""
+
+    # The path as the archive would have named it.
+    path: str
+    # The host path it came from.
+    source: str
+    reason: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"path": self.path, "source": self.source, "reason": self.reason}
+
+
+@dataclass(frozen=True)
 class ArchiveBuildResult:
     """What a build produced, before the file is renamed into place."""
 
@@ -66,6 +92,9 @@ class ArchiveBuildResult:
     payload_sha256: str
     created_at: str
     per_service: dict[str, dict[str, int]]
+    # The paths the worker could not read. A non-empty list means the
+    # archive is incomplete — and it says so.
+    skipped: tuple[SkippedPath, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -103,19 +132,77 @@ def _hash_stream(fileobj: Any) -> Any:
     return _HashingReader(fileobj)
 
 
-def _matches(relative: str, patterns: Sequence[str]) -> bool:
+def _translate(pattern: str) -> str:
+    """Translate a path glob into a regular expression.
+
+    ``**/`` matches zero or more path segments, ``*`` never crosses a
+    ``/``. The first implementation used ``fnmatch``, where ``**/``
+    cannot match a leading segment — so ``**/cache/**`` never applied
+    to a top-level ``cache/``.
+    """
+    out: list[str] = []
+    index = 0
+    length = len(pattern)
+    while index < length:
+        char = pattern[index]
+        if char == "*":
+            end = index
+            while end < length and pattern[end] == "*":
+                end += 1
+            stars = end - index
+            if stars >= 2 and end < length and pattern[end] == "/":
+                out.append("(?:[^/]+/)*")
+                index = end + 1
+                continue
+            if stars >= 2:
+                out.append(".*")
+                index = end
+                continue
+            out.append("[^/]*")
+            index = end
+            continue
+        if char == "?":
+            out.append("[^/]")
+            index += 1
+            continue
+        if char == "[":
+            end = pattern.find("]", index + 1)
+            if end == -1:
+                out.append(re.escape(char))
+                index += 1
+                continue
+            body = pattern[index + 1 : end]
+            if body.startswith("!"):
+                body = "^" + body[1:]
+            out.append("[" + body + "]")
+            index = end + 1
+            continue
+        out.append(re.escape(char))
+        index += 1
+    return "".join(out)
+
+
+@lru_cache(maxsize=256)
+def _compiled(pattern: str) -> re.Pattern[str]:
+    return re.compile("^" + _translate(pattern) + "$")
+
+
+def path_glob_match(relative: str, pattern: str) -> bool:
+    """Whether the path ``relative`` matches the path glob ``pattern``."""
+    return _compiled(pattern).match(relative) is not None
+
+
+def path_glob_excluded(relative: str, patterns: Sequence[str]) -> bool:
     """Whether ``relative`` is excluded by any pattern.
 
     A pattern ending in ``/**`` also excludes the directory itself, so
-    the whole subtree is skipped rather than an empty directory left
+    the whole subtree is pruned rather than an empty directory left
     behind.
     """
-    import fnmatch
-
     for pattern in patterns:
-        if fnmatch.fnmatch(relative, pattern):
+        if path_glob_match(relative, pattern):
             return True
-        if pattern.endswith("/**") and fnmatch.fnmatch(relative, pattern[:-3].rstrip("/")):
+        if pattern.endswith("/**") and path_glob_match(relative, pattern[:-3].rstrip("/")):
             return True
     return False
 
@@ -127,19 +214,39 @@ def _excludes_whole_dir(archive_path: str, patterns: Sequence[str]) -> bool:
     directory itself can be carried over in one move instead of file by
     file.
     """
-    import fnmatch
-
     for pattern in patterns:
         if not pattern.endswith("/**"):
             continue
         prefix = pattern[:-3]
-        if fnmatch.fnmatch(archive_path, prefix) or fnmatch.fnmatch(archive_path, f"{prefix}/**"):
+        if path_glob_match(archive_path, prefix) or path_glob_match(archive_path, f"{prefix}/**"):
             return True
     return False
 
 
+def _reason(exc: OSError) -> str:
+    """A short, stable reason for an OSError the worker hit."""
+    if exc.errno in (errno.EACCES, errno.EPERM):
+        return "permission denied"
+    return exc.strerror or str(exc)
+
+
+def _relative_to_root(path: str, root: Path) -> str:
+    """``path`` relative to ``root``, in the archive's slash form."""
+    try:
+        relative = os.path.relpath(path, root)
+    except ValueError:
+        return path
+    if relative == ".":
+        return ""
+    return relative.replace(os.sep, "/")
+
+
 def excluded_paths_under(
-    root: Path, archive_path: str, patterns: Sequence[str]
+    root: Path,
+    archive_path: str,
+    patterns: Sequence[str],
+    *,
+    on_skip: Callable[[str, str], None] | None = None,
 ) -> list[tuple[str, bool]]:
     """The paths under ``root`` that the exclude patterns kept out of the archive.
 
@@ -147,11 +254,21 @@ def excluded_paths_under(
     rule mirrors the builder's exactly: a file is excluded when its
     *archive-relative* path matches, and a directory is excluded as a
     whole when every file under it is.
+
+    An unreadable directory is reported through ``on_skip`` instead of
+    vanishing: the excluded paths that were never listed are never
+    carried over, and the loss must not be silent.
     """
     out: list[tuple[str, bool]] = []
     if not root.is_dir() or root.is_symlink():
         return out
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+
+    def onerror(exc: OSError) -> None:
+        if on_skip is None:
+            return
+        on_skip(_relative_to_root(str(exc.filename or ""), root), _reason(exc))
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=onerror):
         current = Path(dirpath)
         rel_dir = str(current.relative_to(root)).replace(os.sep, "/")
         if rel_dir == ".":
@@ -171,25 +288,40 @@ def excluded_paths_under(
         for name in sorted(filenames):
             rel = f"{rel_dir}/{name}".lstrip("/")
             arc = f"{archive_path}/{rel}"
-            if _matches(arc, patterns):
+            if path_glob_excluded(arc, patterns):
                 out.append((rel, False))
     return out
 
 
-def _walk(root: Path, exclude_globs: Sequence[str]) -> Iterator[tuple[Path, str]]:
+def _walk(
+    root: Path,
+    exclude_globs: Sequence[str],
+    *,
+    on_skip: Callable[[str, str], None] | None = None,
+) -> Iterator[tuple[Path, str]]:
     """Yield ``(path, path relative to the root)`` for every file under ``root``.
 
     Symlinks are archived as symlinks, not followed: a link into the
     model vault must not pull the vault into the archive, and a link
     cycle must not hang the walk. A file root yields itself with an
     empty relative path.
+
+    An unreadable directory is reported through ``on_skip``. Without an
+    ``onerror`` handler ``os.walk`` swallows the error and drops the
+    directory — the archive would look complete and hold no database.
     """
     if root.is_file() or root.is_symlink():
         yield root, ""
         return
     if not root.is_dir():
         return
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+
+    def onerror(exc: OSError) -> None:
+        if on_skip is None:
+            return
+        on_skip(_relative_to_root(str(exc.filename or ""), root), _reason(exc))
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=onerror):
         current = Path(dirpath)
         rel_dir = str(current.relative_to(root)).replace(os.sep, "/")
         if rel_dir == ".":
@@ -197,7 +329,7 @@ def _walk(root: Path, exclude_globs: Sequence[str]) -> Iterator[tuple[Path, str]
         keep: list[str] = []
         for name in sorted(dirnames):
             rel = f"{rel_dir}/{name}".lstrip("/")
-            if _matches(rel, exclude_globs):
+            if path_glob_excluded(rel, exclude_globs):
                 continue
             child = current / name
             if child.is_symlink():
@@ -208,7 +340,7 @@ def _walk(root: Path, exclude_globs: Sequence[str]) -> Iterator[tuple[Path, str]
         for name in sorted(filenames):
             path = current / name
             rel = f"{rel_dir}/{name}".lstrip("/")
-            if _matches(rel, exclude_globs):
+            if path_glob_excluded(rel, exclude_globs):
                 continue
             yield path, rel
 
@@ -228,9 +360,14 @@ def build_archive(
     The caller owns the file name and the rename into place; this
     function only writes. It returns the file index and the payload
     digest so the caller can verify the result before publishing it.
+
+    A path the worker cannot read is skipped and recorded, never fatal:
+    the operator cannot fix a foreign-owned file from the worker, and a
+    backup that dies on one loses the whole node's data with it.
     """
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     files: list[ArchiveFile] = []
+    skipped: list[SkippedPath] = []
     per_service: dict[str, dict[str, int]] = {}
     scope_payload = [entry.to_dict() for entry in entries]
 
@@ -240,21 +377,51 @@ def build_archive(
             if not source.exists():
                 continue
             is_file_entry = source.is_file() or source.is_symlink()
-            if is_file_entry and _matches(entry.archive_path, exclude_globs):
+            if is_file_entry and path_glob_excluded(entry.archive_path, exclude_globs):
                 continue
-            for path, relative in _walk(source, exclude_globs):
+
+            def note(relative: str, reason: str, entry: ScopeEntry = entry) -> None:
+                skipped.append(
+                    SkippedPath(
+                        path=f"{entry.archive_path}/{relative}".rstrip("/"),
+                        source=str(entry.source / relative) if relative else str(entry.source),
+                        reason=reason,
+                    )
+                )
+
+            for path, relative in _walk(source, exclude_globs, on_skip=note):
                 arcname = (
                     entry.archive_path if is_file_entry else f"{entry.archive_path}/{relative}"
                 )
-                if _matches(arcname, exclude_globs):
+                if path_glob_excluded(arcname, exclude_globs):
                     continue
-                info = tar.gettarinfo(str(path), arcname=arcname)
+                try:
+                    info = tar.gettarinfo(str(path), arcname=arcname)
+                except OSError as exc:
+                    skipped.append(SkippedPath(path=arcname, source=str(path), reason=_reason(exc)))
+                    continue
                 if info.isreg():
-                    with open(path, "rb") as fh:
-                        reader = _hash_stream(fh)
-                        tar.addfile(info, reader)  # type: ignore[arg-type]
-                        digest = reader.digest.hexdigest()
-                        size = info.size
+                    try:
+                        with open(path, "rb") as handle:
+                            reader = _hash_stream(handle)
+                            try:
+                                tar.addfile(info, reader)  # type: ignore[arg-type]
+                            except OSError as exc:
+                                # The member is half-written: the archive
+                                # would be corrupt, so the build fails
+                                # instead of the file. A corrupt archive
+                                # is worse than a missing one.
+                                raise ArchiveBuildError(
+                                    f"{path}: the file could not be copied into the archive: {exc}"
+                                ) from exc
+                            digest = reader.digest.hexdigest()
+                            size = info.size
+                    except OSError as exc:
+                        # The open failed: the file is not readable.
+                        skipped.append(
+                            SkippedPath(path=arcname, source=str(path), reason=_reason(exc))
+                        )
+                        continue
                 else:
                     # A symlink or a directory: the link target is not
                     # copied, so there is no content to digest.
@@ -279,6 +446,8 @@ def build_archive(
             "total_bytes": sum(f.size for f in files),
             "file_count": len(files),
             "payload_sha256": payload_sha256,
+            "complete": not skipped,
+            "skipped": [s.to_dict() for s in skipped],
             "files": [f.to_dict() for f in files],
         }
         raw = json.dumps(manifest, indent=2, sort_keys=True).encode()
@@ -296,6 +465,7 @@ def build_archive(
         payload_sha256=payload_sha256,
         created_at=created_at,
         per_service=per_service,
+        skipped=tuple(skipped),
     )
 
 
@@ -438,12 +608,16 @@ def extract_archive(archive_path: Path, dest_dir: Path) -> dict[str, Any]:
 __all__ = [
     "MANIFEST_NAME",
     "MANIFEST_SCHEMA_VERSION",
+    "ArchiveBuildError",
     "ArchiveBuildResult",
     "ArchiveFile",
+    "SkippedPath",
     "VerificationResult",
     "build_archive",
     "excluded_paths_under",
     "extract_archive",
+    "path_glob_excluded",
+    "path_glob_match",
     "read_manifest",
     "sha256_file",
     "verify_archive",

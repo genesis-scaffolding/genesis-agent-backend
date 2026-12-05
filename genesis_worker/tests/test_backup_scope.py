@@ -147,3 +147,20 @@ def test_the_node_level_state_files_are_never_in_the_scope(tmp_path: Path) -> No
     assert state_dir / "enabled_services.yaml" not in sources
     assert state_dir / "port_allocations.yaml" not in sources
     assert state_dir / "catalog.json" not in sources
+
+
+def test_a_service_cache_is_never_its_own_scope_entry(tmp_path: Path) -> None:
+    """The model cache is inside the data dir — it is never a scope entry.
+
+    The scope is the service's roots; what the excludes leave out of
+    them is the archive builder's business.
+    """
+    roots = _roots(tmp_path)
+    roots.data_dir.mkdir(parents=True)
+    (roots.data_dir / "ml-cache").mkdir()
+    (roots.data_dir / "ml-cache" / "model.bin").write_bytes(b"weights")
+
+    entries = resolve_scope([roots], BackupScopeSettings(), enabled=["vaultwarden"])
+
+    sources = {str(entry.source) for entry in entries}
+    assert str(roots.data_dir / "ml-cache") not in sources

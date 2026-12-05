@@ -10,6 +10,7 @@ tmp directory for the archive, and a SQLite file the test owns.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 
@@ -398,3 +399,74 @@ def test_the_restore_refuses_an_unknown_archive(tmp_path: Path) -> None:
     worker = GenesisWorker(settings=settings)
     with pytest.raises(ValueError):
         worker.start_restore("backup-does-not-exist.tar.gz", confirm=True)
+
+
+def test_a_restore_names_the_gaps_the_archive_records(tmp_path: Path) -> None:
+    """An archive that skipped paths is restored with the gaps named.
+
+    The backup could not read the postgres cluster — the restore must not
+    pretend the cluster comes back.
+    """
+    svc, entry, _db = _service(tmp_path)
+    report = run_backup(_backup_request(tmp_path, [entry], [svc]))
+    archive = tmp_path / "backups" / str(report.archive_name)
+
+    def add_gaps(manifest: dict) -> dict:
+        manifest["skipped"] = [
+            {
+                "path": "data/vaultwarden/db",
+                "source": "/data/vaultwarden/db",
+                "reason": "permission denied",
+            }
+        ]
+        manifest["complete"] = False
+        return manifest
+
+    _rewrite_manifest(archive, add_gaps)
+
+    restore = run_restore(_restore_request(tmp_path, archive, [svc]))
+
+    assert "data/vaultwarden/db" in restore.archive_skipped_paths
+    assert "data/vaultwarden/db" in restore.message
+    assert restore.complete is False
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="root reads and removes a 0000 directory")
+def test_a_restore_over_an_unreadable_live_path_reports_the_loss(tmp_path: Path) -> None:
+    """A directory the worker cannot read is still swapped — and the loss is named.
+
+    The rename needs the *parent*, which the worker owns, so the swap
+    works. What does not work is listing the aside (the excluded paths
+    are not carried over) and removing it (the copy stays on disk).
+    Neither is silent.
+    """
+    svc, entry, _db = _service(tmp_path)
+    installs = entry.source / "installs" / "demo" / "1.0.0"
+    installs.mkdir(parents=True)
+    (installs / "demo").write_bytes(b"ELF")
+
+    report = run_backup(
+        _backup_request(tmp_path, [entry], [svc], exclude_globs=("**/installs/**",))
+    )
+    archive = tmp_path / "backups" / str(report.archive_name)
+
+    # The live tree becomes unreadable — the root-owned directory case.
+    entry.source.chmod(0o000)
+    try:
+        restore = run_restore(_restore_request(tmp_path, archive, [svc]))
+    finally:
+        entry.source.chmod(0o700)
+
+    # The swap happened: the live tree holds the archive's content.
+    assert (entry.source / "vault.db").is_file()
+    # The excluded paths were not carried over — and that is reported.
+    assert not (entry.source / "installs").exists()
+    assert restore.skipped_paths
+    # The pre-restore copy could not be removed — it is named.
+    assert restore.kept_copies
+    kept = Path(restore.kept_copies[0])
+    assert kept.is_dir()
+    assert str(kept) in restore.message or any(str(kept) in f for f in restore.failures)
+    # Give the copy back its permissions so the test's cleanup can
+    # remove it.
+    kept.chmod(0o700)
