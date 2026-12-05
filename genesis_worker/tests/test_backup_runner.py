@@ -14,6 +14,7 @@ import pytest
 
 from genesis_worker.tests._factories import FakeService
 from genesis_worker.utils.backups import archive as archive_module
+from genesis_worker.utils.backups.archive import read_manifest
 from genesis_worker.utils.backups.runner import BackupRunRequest, run_backup
 from genesis_worker.utils.backups.scope import ScopeEntry
 
@@ -148,3 +149,52 @@ def test_the_published_archive_records_its_gaps(
     assert len(records) == 1
     assert records[0].skipped_paths == ("data/immich/trees.json",)
     assert records[0].name == report.archive_name
+
+
+def test_the_report_carries_a_count_and_the_first_fifty_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The manifest holds every gap; the report holds a count and the first 50.
+
+    A tree of unreadable files would otherwise put thousands of paths
+    into the report and the index.
+    """
+    from genesis_worker.utils.backups.runner import REPORTED_SKIP_LIMIT
+    from genesis_worker.utils.state.backups import read_backup_state
+
+    data = tmp_path / "data" / "immich"
+    data.mkdir(parents=True)
+    blocked = []
+    for index in range(REPORTED_SKIP_LIMIT + 10):
+        path = data / f"tree-{index:03d}.json"
+        path.write_bytes(b"{}")
+        blocked.append(path)
+
+    real_open = builtins.open
+
+    def fake_open(file, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if str(file) in {str(p) for p in blocked}:
+            raise PermissionError(13, "Permission denied", str(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(archive_module, "open", fake_open, raising=False)
+
+    service = FakeService("immich", running=True)
+    report = run_backup(_request(tmp_path, _entry(data), service))
+
+    total = REPORTED_SKIP_LIMIT + 10
+    # The report: the count and the first 50.
+    assert report.skipped_count == total
+    assert len(report.skipped_paths) == REPORTED_SKIP_LIMIT
+    assert report.archive_skipped_count == total
+    assert len(report.archive_skipped_paths) == REPORTED_SKIP_LIMIT
+    # The message keeps the count.
+    assert f"{total} path(s) could not be read" in report.message
+    # The index record: the count and the first 50.
+    record = read_backup_state(tmp_path / "state").archives[0]
+    assert record.skipped_count == total
+    assert len(record.skipped_paths) == REPORTED_SKIP_LIMIT
+    # The manifest: the full list.
+    archive = tmp_path / "backups" / str(report.archive_name)
+    manifest = read_manifest(archive)
+    assert len(manifest["skipped"]) == total

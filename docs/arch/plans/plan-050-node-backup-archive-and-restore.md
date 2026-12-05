@@ -312,9 +312,9 @@ dropped all three.
 | Settings | `utils/backups/settings.py` | `**/ml-cache/**` joins the built-ins; the sidecar's list is **added to** them, never a replacement |
 | Preflight | `utils/backups/preflight.py` | **new** — `ScopeAudit`, `audit_scope()`: who owns each scope path, whether the worker can read and write it, and the `chown` line that fixes it |
 | Runner | `utils/backups/runner.py` | the preflight step (before the services are stopped); the report's `skipped_paths` / `complete` / `archive_skipped_paths` / `preflight`; the restore names the archive's gaps and the paths it could not carry over |
-| Report model | `utils/models.py` | `BackupReport.skipped_paths`, `.complete`, `.archive_skipped_paths`, `.preflight` |
+| Report model | `utils/models.py` | `BackupReport.skipped_paths`, `.skipped_count`, `.complete`, `.archive_skipped_paths`, `.archive_skipped_count`, `.preflight` |
 | State | `utils/state/backups.py` | the archive record carries the archive's gaps — the manifest is the archive's *last* member, and reading it decompresses the whole archive |
-| Facade | `facade.py` | `backup_preflight()`; `backup_archive_gaps()`; the preflight in `start_backup()` and in `start_restore()` |
+| Facade | `facade.py` | `backup_preflight()`; `backup_archive_gaps()`; the preflight in `start_backup()` and in `start_restore()`; an uploaded archive is indexed with its gaps, so the restore panel never reads its manifest |
 | API | `api/schemas.py`, `api/routes/backups.py` | the `preflight` block on `GET /v1/backups` (a field, not an endpoint) |
 | UI | `ui/_backup_panel.py` | the ownership table; the "incomplete" warning; the restore's gap list behind an explicit acknowledgement; the exclude box now says *added to* the built-ins |
 | Service | `utils/services/compose_service.py` | **the provisioning fix** — the rendered compose file's bind-mount sources are pre-created as the host user, before `docker compose up` |
@@ -343,10 +343,10 @@ untouched, and the shipped specs are unchanged.
 
 | Test | What it proves |
 |---|---|
-| `test_backup_archive.py` | an unreadable file is skipped and recorded (uid-independent: the `open` is stubbed); an unreadable directory is recorded, not dropped; the path glob matches a top-level directory; an excluded directory is never read at all |
+| `test_backup_archive.py` | an unreadable file is skipped and recorded (uid-independent: the `open` is stubbed); an unreadable directory is recorded, not dropped — twice over: the real `0000` permission and the uid-independent stub (`scandir` raises); the path glob matches a top-level directory; an excluded directory is never read at all |
 | `test_backup_preflight.py` | the audit names the owner, the mode and the `chown` line; a readable path audits clean; an excluded path is not audited |
-| `test_backup_runner.py` | a run over an unreadable file completes: `ok`, `complete: false`, the gaps listed, the services restarted |
-| `test_backup_restore.py` | the restore names the gaps the archive records; a live path the worker cannot read is still swapped, and the excluded paths that could not be carried over and the copy that could not be removed are both reported |
+| `test_backup_runner.py` | a run over an unreadable file completes: `ok`, `complete: false`, the gaps listed, the services restarted; the report and the index record carry a count plus the first 50 paths, the manifest the full list |
+| `test_backup_restore.py` | the restore names the gaps the archive records; a live path the worker cannot read is still swapped, and the excluded paths that could not be carried over and the copy that could not be removed are both reported — the carry-over loss is gated uid-independently (the `scandir` stub) |
 | `test_backup_settings.py` / `test_backup_scope.py` | the built-ins always apply; the sidecar's list is additive; `**/ml-cache/**` is in the defaults |
 | `test_compose_bind_mount_dirs.py` | the bind-mount targets exist before `docker compose up`, as the host user; an existing directory keeps its owner and mode; a named volume, a relative source and a `${…}` source are skipped; nothing outside the declared mounts is touched |
 | `test_compose_install_flow.py` | the install flow still works with the pre-creation in place |

@@ -470,3 +470,58 @@ def test_a_restore_over_an_unreadable_live_path_reports_the_loss(tmp_path: Path)
     # Give the copy back its permissions so the test's cleanup can
     # remove it.
     kept.chmod(0o700)
+
+
+def _block_listing(monkeypatch: pytest.MonkeyPatch, fragment: str) -> None:
+    """Make ``scandir`` fail for every path whose name holds ``fragment``.
+
+    The permission error is simulated, so the case holds whoever runs
+    the suite — the pre-restore copy is created by the restore, and its
+    name carries a timestamp the test does not know.
+    """
+    real_scandir = os.scandir
+
+    def fake_scandir(path=".", *args, **kwargs):  # type: ignore[no-untyped-def]
+        if fragment in str(path):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_scandir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+
+
+def test_a_restore_over_an_unlistable_live_path_reports_the_loss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The carry-over loss is reported — whoever runs the suite.
+
+    The pre-restore copy cannot be listed, so the excluded paths in it
+    are not carried over. The loss is named; it is never silent.
+
+    (The copy's *removal* is a different matter: ``shutil.rmtree``
+    lists by file descriptor, which the simulated listing error does
+    not reach. The permission-based case above covers the copy being
+    kept, where the directory really cannot be read.)
+    """
+    svc, entry, _db = _service(tmp_path)
+    installs = entry.source / "installs" / "demo" / "1.0.0"
+    installs.mkdir(parents=True)
+    (installs / "demo").write_bytes(b"ELF")
+
+    report = run_backup(
+        _backup_request(tmp_path, [entry], [svc], exclude_globs=("**/installs/**",))
+    )
+    archive = tmp_path / "backups" / str(report.archive_name)
+
+    # The pre-restore copy cannot be listed — the root-owned directory
+    # case, simulated so the test holds as root too.
+    _block_listing(monkeypatch, RESTORE_ASIDE_SUFFIX)
+
+    restore = run_restore(_restore_request(tmp_path, archive, [svc]))
+
+    # The swap happened: the live tree holds the archive's content.
+    assert (entry.source / "vault.db").is_file()
+    # The excluded paths were not carried over — and that is reported.
+    assert not (entry.source / "installs").exists()
+    assert restore.skipped_paths
+    assert restore.skipped_count == len(restore.skipped_paths)
+    assert restore.complete is False

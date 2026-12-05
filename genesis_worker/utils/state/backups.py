@@ -60,8 +60,10 @@ class BackupArchiveRecord:
     # The paths the archive could not capture. The manifest carries the
     # full list, but the manifest is the archive's last member — reading
     # it means decompressing the whole archive, which no page render
-    # should pay for.
+    # should pay for. The list is the first 50; ``skipped_count`` is the
+    # total.
     skipped_paths: tuple[str, ...] = ()
+    skipped_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -71,17 +73,20 @@ class BackupArchiveRecord:
             "sha256": self.sha256,
             "verified": self.verified,
             "skipped_paths": list(self.skipped_paths),
+            "skipped_count": self.skipped_count,
         }
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> BackupArchiveRecord:
+        skipped = tuple(str(s) for s in raw.get("skipped_paths", []) or [])
         return cls(
             name=str(raw.get("name", "")),
             size_bytes=int(raw.get("size_bytes", 0) or 0),
             created_at=str(raw.get("created_at", "")),
             sha256=raw.get("sha256"),
             verified=bool(raw.get("verified", False)),
-            skipped_paths=tuple(str(s) for s in raw.get("skipped_paths", []) or []),
+            skipped_paths=skipped,
+            skipped_count=int(raw.get("skipped_count", len(skipped)) or 0),
         )
 
 

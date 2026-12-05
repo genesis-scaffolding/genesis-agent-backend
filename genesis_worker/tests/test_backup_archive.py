@@ -259,6 +259,23 @@ def _block_reading(monkeypatch: pytest.MonkeyPatch, blocked: Path) -> None:
     monkeypatch.setattr(archive_module, "open", fake_open, raising=False)
 
 
+def _block_listing(monkeypatch: pytest.MonkeyPatch, blocked: Path) -> None:
+    """Make the walk's ``scandir`` fail for one directory, whoever the reader is.
+
+    ``os.walk`` resolves ``scandir`` from the ``os`` module globals at
+    call time, so patching it there reaches the walk. The permission
+    error is simulated, so the case holds as root too.
+    """
+    real_scandir = os.scandir
+
+    def fake_scandir(path=".", *args, **kwargs):  # type: ignore[no-untyped-def]
+        if str(path) == str(blocked):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_scandir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+
+
 def test_an_unreadable_file_is_skipped_and_recorded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -319,6 +336,36 @@ def test_an_unreadable_directory_is_recorded_not_dropped(tmp_path: Path) -> None
     assert [item["path"] for item in skipped] == ["data/immich/db"]
     assert skipped[0]["reason"] == "permission denied"
     # The rest of the tree is archived.
+    assert "data/immich/config.json" in {f.path for f in built.files}
+
+
+def test_an_unlistable_directory_is_recorded_not_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The silent-loss case, gated whoever runs the suite.
+
+    This is the headline fix's gate: a directory the worker cannot list
+    must be *recorded*, not dropped by ``os.walk``'s swallowed error.
+    """
+    data = tmp_path / "data" / "immich"
+    data.mkdir(parents=True)
+    (data / "config.json").write_bytes(b"{}")
+    cluster = data / "db"
+    cluster.mkdir()
+    (cluster / "PG_VERSION").write_bytes(b"16")
+
+    _block_listing(monkeypatch, cluster)
+
+    dest, built = _build(tmp_path, [_entry(data, "data/immich")])
+
+    manifest = read_manifest(dest)
+    assert manifest["complete"] is False
+    skipped = manifest["skipped"]
+    assert [item["path"] for item in skipped] == ["data/immich/db"]
+    assert skipped[0]["reason"] == "permission denied"
+    # The cluster's content is not in the archive — and the archive says
+    # so instead of pretending it is whole.
+    assert "data/immich/db/PG_VERSION" not in {f.path for f in built.files}
     assert "data/immich/config.json" in {f.path for f in built.files}
 
 

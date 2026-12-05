@@ -120,11 +120,15 @@ class BackupReport:
     # The archive entries that had no live counterpart — left alone.
     uncovered: tuple[str, ...] = ()
     # The paths that are not in the archive: the build's skips plus what
-    # the preflight knew would not be readable.
+    # the preflight knew would not be readable. The first
+    # ``REPORTED_SKIP_LIMIT`` of them — ``skipped_count`` is the total,
+    # and the manifest holds the full list.
     skipped_paths: tuple[str, ...] = ()
+    skipped_count: int = 0
     # The gaps the archive itself records. A restore reads them from the
     # archive's manifest — the paths that were never archived.
     archive_skipped_paths: tuple[str, ...] = ()
+    archive_skipped_count: int = 0
     # Whether the archive (or the restore) is whole — no gap at all.
     complete: bool = True
     # The ownership audit of the scope, taken before anything was
@@ -150,7 +154,9 @@ class BackupReport:
             "carried_paths": list(self.carried_paths),
             "uncovered": list(self.uncovered),
             "skipped_paths": list(self.skipped_paths),
+            "skipped_count": self.skipped_count,
             "archive_skipped_paths": list(self.archive_skipped_paths),
+            "archive_skipped_count": self.archive_skipped_count,
             "complete": self.complete,
             "preflight": [dict(finding) for finding in self.preflight],
         }
@@ -181,7 +187,9 @@ class BackupReport:
             carried_paths=tuple(str(s) for s in raw.get("carried_paths", []) or []),
             uncovered=tuple(str(s) for s in raw.get("uncovered", []) or []),
             skipped_paths=tuple(str(s) for s in raw.get("skipped_paths", []) or []),
+            skipped_count=int(raw.get("skipped_count", 0) or 0),
             archive_skipped_paths=tuple(str(s) for s in raw.get("archive_skipped_paths", []) or []),
+            archive_skipped_count=int(raw.get("archive_skipped_count", 0) or 0),
             complete=bool(raw.get("complete", True)),
             preflight=tuple(preflight),
         )

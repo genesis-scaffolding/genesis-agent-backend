@@ -350,3 +350,78 @@ def test_the_gaps_of_a_foreign_archive_come_from_its_manifest(
         tar.addfile(info, io.BytesIO(raw))
 
     assert worker.backup_archive_gaps(name) == ["data/paperless/db"]
+
+
+def test_an_uploaded_archive_is_indexed_with_its_gaps(worker: GenesisWorker) -> None:
+    """The upload records the gaps — the panel never reads the manifest.
+
+    The manifest is the archive's last member: reading it decompresses
+    the whole archive, and the restore panel is re-rendered on every
+    interaction. The index carries the gaps instead.
+    """
+    import io
+    import json
+    import tarfile
+
+    from genesis_worker.utils.state.backups import read_backup_state
+
+    manifest = {
+        "schema_version": 2,
+        "complete": False,
+        "skipped": [{"path": "data/paperless/db", "source": "x", "reason": "permission denied"}],
+        "scope": [],
+        "files": [],
+    }
+    raw = json.dumps(manifest).encode()
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        info = tarfile.TarInfo("manifest.json")
+        info.size = len(raw)
+        tar.addfile(info, io.BytesIO(raw))
+
+    name = worker.save_uploaded_archive(buffer.getvalue(), "uploaded.tar.gz")
+
+    # The index knows the archive and its gaps.
+    record = next(
+        r for r in read_backup_state(worker.settings.paths.state_dir).archives if r.name == name
+    )
+    assert record.skipped_paths == ("data/paperless/db",)
+    assert record.skipped_count == 1
+    # And the gaps are answered from the index — the manifest is not read.
+    assert worker.backup_archive_gaps(name) == ["data/paperless/db"]
+
+
+def test_the_gaps_of_an_indexed_archive_never_read_the_manifest(
+    worker: GenesisWorker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The common path must not touch the archive at all."""
+    from genesis_worker.utils.backups import archive as archive_module
+    from genesis_worker.utils.state.backups import (
+        BackupArchiveRecord,
+        BackupState,
+        write_backup_state,
+    )
+
+    name = "backup-2026-11-23T14-30-00.tar.gz"
+    _archive(worker, name)
+    write_backup_state(
+        worker.settings.paths.state_dir,
+        BackupState(
+            archives=(
+                BackupArchiveRecord(
+                    name=name,
+                    size_bytes=10,
+                    created_at="2026-11-23T14:30:00+00:00",
+                    skipped_paths=("data/immich/db",),
+                    skipped_count=1,
+                ),
+            )
+        ),
+    )
+
+    def boom(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        raise AssertionError("the manifest must not be read for an indexed archive")
+
+    monkeypatch.setattr(archive_module, "read_manifest", boom)
+
+    assert worker.backup_archive_gaps(name) == ["data/immich/db"]

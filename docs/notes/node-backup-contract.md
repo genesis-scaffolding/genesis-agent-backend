@@ -151,7 +151,8 @@ Start a backup run.
   says it is incomplete (`complete: false`). The operator cannot fix a
   foreign-owned file from the worker; the fix is a `sudo chown`, and
   the `preflight` block of `GET /v1/backups` names the paths that need
-  it.
+  it. The report carries a count plus the first 50 paths; the manifest
+  holds the full list.
 - The run is reported through `GET /v1/backups/jobs/{job_id}`.
 
 ### `POST /v1/backups/restore`
@@ -243,12 +244,15 @@ One job's state, progress log and report.
     `message`, `archive_name`, `archive_path`, `size_bytes`,
     `file_count`, `verified`, `stopped_services`, `restarted_services`,
     `failures`, `kept_copies`, `carried_paths`, `uncovered`,
-    `skipped_paths`, `archive_skipped_paths`, `complete` and
-    `preflight`.
+    `skipped_paths`, `skipped_count`, `archive_skipped_paths`,
+    `archive_skipped_count`, `complete` and `preflight`.
   - `skipped_paths` are the paths that are not in the archive — the
     build's skips plus what the preflight knew would not be readable.
     `archive_skipped_paths` are the gaps the archive itself records.
     `complete` is `false` when there is a gap.
+  - The two path lists carry **the first 50** paths; the matching
+    `*_count` is the total. The archive's manifest holds the full
+    list — the report is a report, not a listing.
 - **Response 4xx**:
   - `404` — no job with that id.
 

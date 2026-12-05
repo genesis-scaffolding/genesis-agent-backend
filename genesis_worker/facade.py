@@ -7,6 +7,7 @@ import shutil
 import socket
 import threading
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -24,7 +25,13 @@ from .contracts import (
 from .registries import ServiceRegistry, SourceRegistry
 from .utils.backups.job import BackupJobManager, JobContext
 from .utils.backups.quiesce import ServiceHandle
-from .utils.backups.runner import BackupRunRequest, RestoreRunRequest, run_backup, run_restore
+from .utils.backups.runner import (
+    REPORTED_SKIP_LIMIT,
+    BackupRunRequest,
+    RestoreRunRequest,
+    run_backup,
+    run_restore,
+)
 from .utils.backups.scope import ScopeEntry, ServiceRoots, resolve_scope
 from .utils.backups.settings import EffectiveBackupSettings, resolve_backup_settings
 from .utils.config_overrides import (
@@ -35,7 +42,14 @@ from .utils.config_overrides import (
     write_user_overrides,
 )
 from .utils.models import BackupArchive, BackupJobView, ServiceInfo, SettingSnapshot, SourceInfo
-from .utils.state.backups import read_backup_state
+from .utils.state.backups import (
+    BackupArchiveRecord,
+    BackupBusyError,
+    BackupState,
+    node_backup_lock,
+    read_backup_state,
+    write_backup_state,
+)
 
 if TYPE_CHECKING:
     from .settings import PathsSettings, Settings
@@ -986,11 +1000,11 @@ class GenesisWorker:
     def backup_archive_gaps(self, archive_name: str) -> list[str]:
         """The paths an archive does not hold — its gaps.
 
-        The index carries the gaps of every archive this worker built.
-        An archive that came from elsewhere has no record, so its
-        manifest is read — the manifest is the archive's last member,
-        and reading it decompresses the whole archive. That is why the
-        gaps are kept in the index.
+        The index carries the gaps of every archive this node knows
+        about — the ones it built and the ones it stored. An archive
+        with no record has its manifest read instead: the manifest is
+        the archive's last member, and reading it decompresses the whole
+        archive, so it is the fallback and not the common path.
         """
         state = read_backup_state(self._settings.paths.state_dir)
         for record in state.archives:
@@ -1017,6 +1031,11 @@ class GenesisWorker:
 
         Returns the archive's name. The restore then takes the same
         path as a stored archive.
+
+        The archive's gaps are read once, here, and recorded in the
+        index: the manifest is the archive's last member, so reading it
+        later would decompress the whole archive on every render of
+        the restore panel.
         """
         backup_dir = self.backup_path()
         backup_dir.mkdir(parents=True, exist_ok=True)
@@ -1032,7 +1051,55 @@ class GenesisWorker:
         target = backup_dir / name
         target.write_bytes(payload)
         target.chmod(0o600)
+        self._record_uploaded_archive(target)
         return target.name
+
+    def _record_uploaded_archive(self, path: Path) -> None:
+        """Add an uploaded archive to the index, with its gaps.
+
+        The gaps come from the archive's manifest — read once, here.
+        A manifest that cannot be read (the upload is not an archive)
+        leaves the record without gaps; the restore reports the file
+        itself.
+        """
+        from .utils.backups.archive import read_manifest
+
+        gaps: list[str] = []
+        try:
+            manifest = read_manifest(path)
+        except (OSError, TypeError, ValueError):
+            manifest = {}
+        raw = manifest.get("skipped")
+        if isinstance(raw, list):
+            for item in raw:
+                gap = str(item.get("path", "")) if isinstance(item, dict) else str(item)
+                if gap:
+                    gaps.append(gap)
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        record = BackupArchiveRecord(
+            name=path.name,
+            size_bytes=size,
+            created_at=datetime.now(UTC).isoformat(timespec="seconds"),
+            skipped_paths=tuple(gaps[:REPORTED_SKIP_LIMIT]),
+            skipped_count=len(gaps),
+        )
+        state_dir = self._settings.paths.state_dir
+        try:
+            with node_backup_lock(state_dir, timeout_s=1.0):
+                state = read_backup_state(state_dir)
+                archives = [a for a in state.archives if a.name != record.name]
+                archives.append(record)
+                archives.sort(key=lambda a: a.name)
+                write_backup_state(
+                    state_dir,
+                    BackupState(archives=tuple(archives), last_report=state.last_report),
+                )
+        except (OSError, BackupBusyError):
+            # The index is busy — the manifest is the fallback then.
+            return
 
     def _resolve_archive(self, archive_name: str) -> Path:
         """The archive's path inside the backup directory. Refuses a traversal."""

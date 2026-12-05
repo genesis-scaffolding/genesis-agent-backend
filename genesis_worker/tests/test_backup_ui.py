@@ -255,3 +255,37 @@ def test_an_incomplete_last_run_is_called_out(tmp_path: Path) -> None:
     warnings = " ".join(str(w.value) for w in at.warning)
     assert "incomplete" in warnings
     assert "data/immich/db" in warnings
+
+
+def test_a_restore_report_that_could_not_carry_over_says_so(tmp_path: Path) -> None:
+    """A restore's gaps are not an incomplete archive — the wording must say so.
+
+    A restore's ``skipped_paths`` are the excluded paths that could not
+    be carried over from the pre-restore copy — the installed binaries,
+    the cache. Calling that "an incomplete archive" is wrong.
+    """
+    from genesis_worker.utils.models import BackupReport
+    from genesis_worker.utils.state.backups import BackupState, write_backup_state
+
+    worker = _worker(tmp_path)
+    report = BackupReport(
+        kind="restore",
+        ok=True,
+        started_at="2026-11-23T14:30:00+00:00",
+        finished_at="2026-11-23T14:31:00+00:00",
+        message="restored 1 entry",
+        complete=False,
+        skipped_paths=("data/immich/installs",),
+        skipped_count=1,
+    )
+    write_backup_state(
+        worker.settings.paths.state_dir,
+        BackupState(last_report=report.to_dict()),
+    )
+
+    at = _render(worker)
+    warnings = " ".join(str(w.value) for w in at.warning)
+    assert "could not carry over" in warnings
+    assert "pre-restore copy" in warnings
+    assert "data/immich/installs" in warnings
+    assert "the last archive is incomplete" not in warnings

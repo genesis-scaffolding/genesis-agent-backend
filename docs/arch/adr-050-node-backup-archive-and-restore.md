@@ -450,10 +450,13 @@ read can raise and records the path instead of propagating it; the walk gets
 an `onerror` handler so an unreadable **directory** is recorded instead of
 silently dropped. The manifest carries a `skipped` array (`path`, `source`,
 `reason`); the run report carries the same list and an `complete` flag; the
-UI shows them as a warning; the restore names them. The node's archive index
-(`backups.yaml`) carries the gaps of every archive it published, because the
-manifest is the archive's *last* member — reading it decompresses the whole
-archive, and no page render should pay that.
+UI shows them as a warning; the restore names them. The manifest holds
+**every** skipped path; the report and the index record carry a count plus
+the first 50. The node's archive index (`backups.yaml`) carries the gaps of
+every archive it published **or stored** (an uploaded archive is indexed
+with its gaps too), because the manifest is the archive's *last* member —
+reading it decompresses the whole archive, and no page render should pay
+that.
 
 **Layer 2 — the provisioning.** `ComposeService.start()` pre-creates every
 bind-mount source the **rendered** compose file declares, as the host user,

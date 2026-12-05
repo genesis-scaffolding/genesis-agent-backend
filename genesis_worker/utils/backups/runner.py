@@ -51,6 +51,15 @@ from .scope import ScopeEntry
 # in the same minute distinguishable.
 RESTORE_ASIDE_SUFFIX = ".restore-backup"
 
+# The manifest carries every skipped path; the report and the index
+# record carry a count plus the first 50. A tree of unreadable files
+# would otherwise put thousands of paths into the report.
+REPORTED_SKIP_LIMIT = 50
+
+# How many paths a report's message names inline. The count is the
+# message's subject; the list is the illustration.
+_MESSAGE_PATH_LIMIT = 10
+
 
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
@@ -352,15 +361,17 @@ def _run_backup_locked(
     restart = restart_services(running, batch_size=request.restart_batch)
     failures.extend(restart.failures)
 
+    gaps = _archive_gaps(built.skipped, preflight)
+    archive_gaps = [str(item.path) for item in built.skipped]
     record = BackupArchiveRecord(
         name=name,
         size_bytes=size,
         created_at=started,
         sha256=digest,
         verified=True,
-        skipped_paths=tuple(s.path for s in built.skipped),
+        skipped_paths=tuple(archive_gaps[:REPORTED_SKIP_LIMIT]),
+        skipped_count=len(archive_gaps),
     )
-    gaps = _archive_gaps(built.skipped, preflight)
     report = BackupReport(
         kind="backup",
         ok=not failures,
@@ -375,8 +386,10 @@ def _run_backup_locked(
         stopped_services=stop.stopped,
         restarted_services=restart.restarted,
         failures=tuple(failures),
-        skipped_paths=tuple(gaps),
-        archive_skipped_paths=tuple(s.path for s in built.skipped),
+        skipped_paths=tuple(gaps[:REPORTED_SKIP_LIMIT]),
+        skipped_count=len(gaps),
+        archive_skipped_paths=tuple(archive_gaps[:REPORTED_SKIP_LIMIT]),
+        archive_skipped_count=len(archive_gaps),
         complete=not gaps,
         preflight=tuple(preflight),
     )
@@ -671,7 +684,7 @@ def _run_restore_locked(
     if archive_gaps:
         message += (
             f"; the archive is missing {len(archive_gaps)} path(s) — they were never "
-            "archived: " + ", ".join(archive_gaps)
+            "archived: " + ", ".join(archive_gaps[:_MESSAGE_PATH_LIMIT])
         )
     if unreadable:
         message += f"; {len(unreadable)} excluded path(s) could not be carried over — not readable"
@@ -690,8 +703,10 @@ def _run_restore_locked(
         kept_copies=tuple(kept),
         carried_paths=tuple(carried),
         uncovered=tuple(uncovered),
-        skipped_paths=tuple(unreadable),
-        archive_skipped_paths=tuple(archive_gaps),
+        skipped_paths=tuple(unreadable[:REPORTED_SKIP_LIMIT]),
+        skipped_count=len(unreadable),
+        archive_skipped_paths=tuple(archive_gaps[:REPORTED_SKIP_LIMIT]),
+        archive_skipped_count=len(archive_gaps),
         complete=not archive_gaps and not unreadable,
         preflight=tuple(request.preflight),
     )
