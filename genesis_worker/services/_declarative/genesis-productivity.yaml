@@ -18,12 +18,15 @@
 #
 # compose kind (not docker kind) because two ports must be published;
 # the docker kind supports exactly one. The runtime port (health probe
-# + web UI endpoint) is the Streamlit UI port, per framework convention.
+# + web UI endpoint) is the FastAPI port, which serves the SPA: the
+# Streamlit surface on :3000 is frozen and deprecated (ADR-037) and is
+# the service's second port.
 #
-# Both host ports are pinned: the Streamlit UI on 3000 and the FastAPI
-# server on 8765. Clients hard-code them (the genesis CLI token stores in
-# two working directories point at http://p3:8765; the UI is bookmarked at
-# :3000), so the framework must not be free to move them. ADR-045.
+# Both host ports are pinned: the FastAPI server on 8765 and the
+# Streamlit UI on 3000. Clients hard-code them (the genesis CLI token
+# stores in two working directories point at http://p3:8765; the UI is
+# bookmarked at :3000), so the framework must not be free to move them.
+# ADR-045.
 #
 # The container's hostname is the worker host's ($hostname) and its ntfy
 # URL points at the cluster's ntfy server ($base_domain), so the app's
@@ -40,21 +43,30 @@ category: utility
 # The cluster-wide canonical label this service answers to (ADR-049).
 # Declaring it asserts that the service is cluster-wide and
 # single-instance; the orchestrator grants that name only while one live
-# instance exists. The API port gets its own canonical name
-# (``api-genesis.<domain>``) — the label prefix is the port's role.
+# instance exists. The second port gets its own canonical name
+# (``legacy-genesis.<domain>``) — the label prefix is the port's role.
 canonical_name: genesis
 
 # The service's routable ports (ADR-049). The UI port is the primary one
-# (it carries the health probe and the web UI endpoint); the API port is
-# the second. The compose template publishes both.
+# (it carries the health probe and the web UI endpoint); the second
+# port is the legacy Streamlit surface. The compose template publishes
+# both.
+#
+# The SPA is served by the FastAPI server on :8765 (ADR-037: the SPA
+# and the API share one origin, so the browser holds a same-origin
+# session cookie and the API is reachable at the same host). The SPA
+# is therefore the UI port, and the canonical name
+# (``genesis.<domain>``) points at it. The frozen Streamlit surface
+# keeps the second port, under its own role label, so it stays
+# reachable while it is being retired.
 ports:
   - label: ui
     primary: true
-    host: $options.listen_port
-    container: 3000
-  - label: api
     host: $options.api_port
     container: 8765
+  - label: legacy
+    host: $options.listen_port
+    container: 3000
 
 capabilities:
   can_generate_config: false
@@ -71,9 +83,9 @@ resource_estimate:
   cpu_cores_recommended: 1
 
 compose_version: "3.8"
-# Health probe: the FastAPI /health endpoint. The probe runs against the
-# Streamlit port (framework derives it from options.listen_port), and
-# streamlit answers 200 on /, so this path just needs to exist there.
+# Health probe: the FastAPI /health endpoint. The probe runs against
+# the UI port (framework derives it from options.api_port), and the
+# FastAPI answers 200 on both / and /health.
 health_probe_path: /
 
 # Built by the project's GitHub Actions workflow (master + tags); the
