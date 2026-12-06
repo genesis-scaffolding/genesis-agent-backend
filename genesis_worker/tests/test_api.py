@@ -277,7 +277,9 @@ def test_service_summary_reports_the_declared_ports(client: TestClient) -> None:
     if genesis is None:
         pytest.skip("genesis-productivity is not registered in this worker")
     assert genesis["canonical_name"] == "genesis"
-    assert [port["label"] for port in genesis["ports"]] == ["ui", "api"]
+    # The primary port is the SPA's (the SPA is served by the FastAPI,
+    # ADR-037); the frozen Streamlit surface is the second port.
+    assert [port["label"] for port in genesis["ports"]] == ["ui", "legacy"]
     assert [port["primary"] for port in genesis["ports"]] == [True, False]
 
 

@@ -2148,16 +2148,21 @@ def test_genesis_productivity_asks_for_two_ports(tmp_path: Path) -> None:
     Clients hard-code them (the genesis CLI token stores point at
     ``http://p3:8765``; the UI is bookmarked at ``:3000``), so the spec
     declares them instead of asking the framework for one.
+
+    The **primary** port is the FastAPI's 8765: the SPA is served by the
+    API (ADR-037), so that is the service's web UI endpoint and the
+    framework's runtime port. The Streamlit surface on 3000 is frozen
+    and deprecated, and is the service's second port.
     """
     svc = load_service_spec(
         _DECLARATIVE_DIR / "genesis-productivity.yaml",
         ctx=service_ctx(tmp_path, name="genesis-productivity"),
     )
     assert isinstance(svc, ComposeService)
-    assert svc.config.listen_port == 3000
+    assert svc.config.listen_port == 8765
     assert svc.declared_port_markers() == ()
-    assert svc.declared_host_port() == 3000
-    assert svc.effective_host_port() == 3000
+    assert svc.declared_host_port() == 8765
+    assert svc.effective_host_port() == 8765
     # The template publishes both fixed ports.
     assert '"0.0.0.0:3000:3000"' in svc.config.compose_template
     assert '"0.0.0.0:8765:8765"' in svc.config.compose_template
@@ -2216,7 +2221,12 @@ def test_single_port_specs_declare_their_canonical_name(
 
 
 def test_genesis_productivity_declares_its_ports_and_canonical_name(tmp_path: Path) -> None:
-    """The productivity stack declares both of its ports (ADR-051)."""
+    """The productivity stack declares both of its ports (ADR-051).
+
+    The primary port is the SPA's: the SPA is served by the FastAPI
+    (ADR-037), so the canonical name points at it. The frozen Streamlit
+    surface is the second port, under its own role label.
+    """
     svc = load_service_spec(
         _DECLARATIVE_DIR / "genesis-productivity.yaml",
         ctx=service_ctx(tmp_path, name="genesis-productivity"),
@@ -2224,11 +2234,11 @@ def test_genesis_productivity_declares_its_ports_and_canonical_name(tmp_path: Pa
     assert isinstance(svc, ComposeService)
     assert svc.canonical_name() == "genesis"
     assert [(port.label, port.primary, port.host) for port in svc.config.ports] == [
-        ("ui", True, 3000),
-        ("api", False, 8765),
+        ("ui", True, 8765),
+        ("legacy", False, 3000),
     ]
     # The allocator keeps off both fixed ports.
-    assert svc.declared_host_ports() == (3000, 8765)
+    assert set(svc.declared_host_ports()) == {3000, 8765}
 
 
 # --- the productivity container's identity (ADR-056) ------------------------
