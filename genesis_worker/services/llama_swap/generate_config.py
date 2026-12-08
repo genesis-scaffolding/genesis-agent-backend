@@ -13,6 +13,7 @@ Both the YAML writer (:func:`build_config`) and the config editor UI
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shlex
@@ -27,7 +28,14 @@ from pydantic import ValidationError
 
 from ...contracts import Catalog, ComputeDevice, ModelEntry
 from .engines import Engine, engine_for_file
-from .radiance import RadianceSettings, container_model_path, render_radiance_cmd
+from .radiance import (
+    KvCacheDtype,
+    RadianceSettings,
+    config_path_for,
+    container_model_path,
+    render_radiance_cmd,
+    render_radiance_config,
+)
 from .recipes import BUNDLED_RECIPES_PATH, RadianceRecipe, Recipe, Recipes
 
 # Resource policy thresholds (bytes). When a model's weight size exceeds
@@ -60,6 +68,12 @@ DEFAULT_HARDCODED_FLAGS: tuple[str, ...] = (
     "--port ${PORT}",
     "--host 127.0.0.1",
 )
+
+# The payload keys that carry a radiance entry's own config file. They are
+# stripped before the payload is serialized: the file is written beside
+# config.yaml and mounted into the container, not named in it.
+RADIANCE_CONFIG_KEY = "_radiance_config"
+RADIANCE_CONFIG_PATH_KEY = "_radiance_config_path"
 
 _SAMPLING_FLAGS: dict[str, str] = {
     "temp": "--temp",
@@ -195,6 +209,11 @@ class EvaluatedConfig:
     hardcoded_flags: tuple[str, ...] = DEFAULT_HARDCODED_FLAGS
     engine: Engine = Engine.LLAMA_SERVER
     radiance: RadianceSettings | None = None
+    # The radiance file this entry's command mounts: its host path and its
+    # content. The file carries the tuning knobs, so it lives beside the
+    # config that names it.
+    radiance_config_path: Path | None = None
+    radiance_config: str | None = None
 
 
 @dataclass(frozen=True)
@@ -719,28 +738,30 @@ def _evaluate_radiance_recipe(
     gpu_headroom_mib, gpu_headroom_mib_source = _radiance_cascade_value(
         radiance_overrides, recipe, "gpu_headroom_mib", base_settings.gpu_headroom_mib
     )
-    extra_flags, extra_flags_source = _radiance_cascade_value(
-        radiance_overrides, recipe, "extra_flags", base_settings.extra_flags
+    extra_config, extra_config_source = _radiance_cascade_value(
+        radiance_overrides, recipe, "extra_config", base_settings.extra_config
     )
     settings = replace(
         base_settings,
         tp=int(tp),
         max_model_len=int(max_model_len),
         max_num_seqs=int(max_num_seqs),
-        kv_cache_dtype=str(kv_cache_dtype),
+        kv_cache_dtype=KvCacheDtype(kv_cache_dtype),
         gpu_headroom_mib=int(gpu_headroom_mib),
-        extra_flags=tuple(str(flag) for flag in extra_flags),
+        extra_config=dict(extra_config),
     )
 
     model_path = container_model_path(files.filename)
-    cmd = render_radiance_cmd(settings, files.main, model_path)
+    config_path = config_path_for(settings, entry_id)
+    config_text = render_radiance_config(settings, entry_id, model_path)
+    cmd = render_radiance_cmd(settings, files.main, model_path, config_path)
     provenance = {
         "tp": tp_source,
         "max_model_len": max_model_len_source,
         "max_num_seqs": max_num_seqs_source,
         "kv_cache_dtype": kv_cache_dtype_source,
         "gpu_headroom_mib": gpu_headroom_mib_source,
-        "extra_flags": extra_flags_source,
+        "extra_config": extra_config_source,
         "ctx_size": max_model_len_source,
     }
     return EvaluatedConfig(
@@ -762,12 +783,14 @@ def _evaluate_radiance_recipe(
         chat_template_kwargs={},
         provenance=provenance,
         cmd=cmd,
-        extra_flags=settings.extra_flags,
+        extra_flags=(),
         device=None,
         env=(),
         hardcoded_flags=(),
         engine=Engine.RADIANCE,
         radiance=settings,
+        radiance_config_path=config_path,
+        radiance_config=config_text,
     )
 
 
@@ -1031,6 +1054,12 @@ def build_entry(
             "unloadTimeout": settings.unload_timeout_s,
             "resolved_from": evaluated.matched_recipe,
         }
+        # The knobs ride in the mounted file, so config.yaml would not change
+        # when they do. The hash of the file makes it change, which makes
+        # llama-swap reload and restart the container with the new file.
+        payload["radiance_config_hash"] = _config_hash(evaluated.radiance_config)
+        payload[RADIANCE_CONFIG_PATH_KEY] = str(evaluated.radiance_config_path or "")
+        payload[RADIANCE_CONFIG_KEY] = evaluated.radiance_config or ""
         return entry_id, payload
 
     payload = {
@@ -1115,6 +1144,8 @@ def emit_payload(
     models = {}
     for entry_id, data in entries:
         d = dict(data)
+        d.pop(RADIANCE_CONFIG_KEY, None)
+        d.pop(RADIANCE_CONFIG_PATH_KEY, None)
         if "cmd" in d:
             d["cmd"] = _LiteralBlock(d["cmd"])
         models[entry_id] = d
@@ -1125,6 +1156,13 @@ def emit_payload(
         "root": root,
         "models": models,
     }
+
+
+def _config_hash(text: str | None) -> str:
+    """A short digest of a radiance config file's content."""
+    if not text:
+        return ""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
 class _LiteralBlock(str):
@@ -1148,12 +1186,17 @@ def write_config(
     generated_at: str,
     health_check_timeout_s: int = 60,
 ) -> bool:
-    """Write ``config.yaml`` iff content differs. Returns True iff a write happened.
+    """Write ``config.yaml`` and the files it mounts. True iff anything changed.
 
     Preserves the existing mtime on no-op rebuilds so llama-swap's
     ``-watch-config`` doesn't reload on a no-op (this is the same
     safety the old hand-rolled emitter had).
+
+    A radiance entry mounts a file of its own. It is written first: a
+    reload can start a container at any moment, and the container needs the
+    file it mounts to be there.
     """
+    changed = _write_sidecars(entries)
     payload = emit_payload(
         entries,
         root,
@@ -1173,9 +1216,29 @@ def write_config(
         path.write_text(text)
         return True
     if existing == text:
-        return False
+        return changed
     path.write_text(text)
     return True
+
+
+def _write_sidecars(entries: list[tuple[str, dict]]) -> bool:
+    """Write the files the entries mount. True iff anything changed."""
+    changed = False
+    for _entry_id, data in entries:
+        path_text = data.get(RADIANCE_CONFIG_PATH_KEY)
+        content = data.get(RADIANCE_CONFIG_KEY)
+        if not path_text or content is None:
+            continue
+        path = Path(str(path_text))
+        try:
+            if path.read_text() == content:
+                continue
+        except (FileNotFoundError, OSError):
+            pass
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(content))
+        changed = True
+    return changed
 
 
 def read_generated_at(path: Path) -> str | None:

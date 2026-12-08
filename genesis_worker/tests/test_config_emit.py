@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import yaml
+
 from genesis_worker.contracts.catalog import Catalog, ModelEntry, ModelPiece
 from genesis_worker.services.llama_swap.generate_config import (
     BuildOptions,
@@ -151,6 +153,7 @@ def _radiance_entries(tmp_path: Path) -> list[tuple[str, dict]]:
         radiance=RadianceSettings(
             image_ref="stilldeadcode/radiance:latest",
             group_gids=(("render", "992"), ("video", "44")),
+            config_dir=tmp_path / "radiance",
         ),
     )
     recipes = Recipes(
@@ -181,6 +184,72 @@ def test_rad_entry_emits_no_env_array(tmp_path: Path) -> None:
     payload = emit_payload(entries, root="/tmp", generated_at="x")
     model = payload["models"]["qwen3-8-27b-mxfp4"]
     assert "env" not in model
+
+
+def test_rad_entry_payload_hides_the_sidecar(tmp_path: Path) -> None:
+    entries = _radiance_entries(tmp_path)
+    payload = emit_payload(entries, root="/tmp", generated_at="x")
+    model = payload["models"]["qwen3-8-27b-mxfp4"]
+    assert not [key for key in model if key.startswith("_radiance")]
+
+
+def test_write_config_writes_the_radiance_file_it_mounts(tmp_path: Path) -> None:
+    out = tmp_path / "config.yaml"
+    entries = _radiance_entries(tmp_path)
+
+    assert write_config(out, entries, root="/tmp", generated_at="x") is True
+
+    sidecar = tmp_path / "radiance" / "qwen3-8-27b-mxfp4.yaml"
+    assert sidecar.is_file()
+    document = yaml.safe_load(sidecar.read_text())
+    assert list(document["models"]) == ["qwen3-8-27b-mxfp4"]
+    assert document["models"]["qwen3-8-27b-mxfp4"]["kv-cache-dtype"] == "i8"
+    assert f"-v {sidecar}:/etc/radiance/radiance.yaml:ro" in out.read_text()
+
+
+def test_write_config_reports_a_change_when_only_the_radiance_file_changed(
+    tmp_path: Path,
+) -> None:
+    out = tmp_path / "config.yaml"
+    entries = _radiance_entries(tmp_path)
+    write_config(out, entries, root="/tmp", generated_at="x")
+
+    changed = [(entry_id, dict(data)) for entry_id, data in entries]
+    sidecar = tmp_path / "radiance" / "qwen3-8-27b-mxfp4.yaml"
+    changed[0][1]["_radiance_config"] = sidecar.read_text() + "\n# changed\n"
+
+    assert write_config(out, changed, root="/tmp", generated_at="x") is True
+    assert sidecar.read_text().endswith("# changed\n")
+
+
+def test_rad_entry_hash_moves_when_the_knobs_change(tmp_path: Path) -> None:
+    entries = _radiance_entries(tmp_path)
+    payload = emit_payload(entries, root="/tmp", generated_at="x")
+    first = payload["models"]["qwen3-8-27b-mxfp4"]["radiance_config_hash"]
+
+    options = BuildOptions(
+        repo_root=tmp_path,
+        radiance=RadianceSettings(
+            image_ref="stilldeadcode/radiance:latest",
+            group_gids=(("render", "992"), ("video", "44")),
+            config_dir=tmp_path / "radiance",
+            max_model_len=65536,
+        ),
+    )
+    recipes = Recipes(
+        default=Recipe(name="default"),
+        matchable=[Recipe(name="radiance-qwen3-8-27b-mxfp4", match="qwen3.8-27b-mxfp4")],
+    )
+    payload = emit_payload(
+        build_config(_radiance_catalog(), recipes, options=options),
+        root="/tmp",
+        generated_at="x",
+    )
+    second = payload["models"]["qwen3-8-27b-mxfp4"]["radiance_config_hash"]
+
+    assert first
+    assert second
+    assert first != second
 
 
 def test_emitted_global_health_check_timeout_follows_the_option() -> None:

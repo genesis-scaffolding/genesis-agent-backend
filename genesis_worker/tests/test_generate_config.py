@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Literal
 
 import pytest
+import yaml
 
 from genesis_worker.contracts.catalog import Catalog, ModelEntry, ModelPiece
 from genesis_worker.contracts.classify import classify
@@ -32,7 +33,11 @@ from genesis_worker.services.llama_swap.generate_config import (
     walk_models,
 )
 from genesis_worker.services.llama_swap.overrides import OverridesStore
-from genesis_worker.services.llama_swap.radiance import RadianceSettings
+from genesis_worker.services.llama_swap.radiance import (
+    CONTAINER_CONFIG_PATH,
+    KvCacheDtype,
+    RadianceSettings,
+)
 from genesis_worker.services.llama_swap.recipes import (
     BUNDLED_RECIPES_PATH,
     RadianceRecipe,
@@ -1035,6 +1040,7 @@ def _radiance_options(tmp_path: Path, **overrides: object) -> BuildOptions:
     values: dict[str, object] = {
         "image_ref": "stilldeadcode/radiance:latest",
         "group_gids": (("render", "992"), ("video", "44")),
+        "config_dir": tmp_path / "radiance",
     }
     values.update(overrides)
     return BuildOptions(
@@ -1143,6 +1149,18 @@ def _evaluate_rad(
     )
 
 
+def _rad_config(evaluated: EvaluatedConfig) -> dict:
+    """The radiance file the entry mounts, parsed."""
+    assert evaluated.radiance_config is not None
+    document = yaml.safe_load(evaluated.radiance_config)
+    assert isinstance(document, dict)
+    return document
+
+
+def _rad_model(evaluated: EvaluatedConfig) -> dict:
+    return _rad_config(evaluated)["models"]["qwen3-8-27b-mxfp4"]
+
+
 def test_rad_piece_is_an_llm_candidate(tmp_path: Path) -> None:
     catalog = Catalog(
         root="/tmp/vault",
@@ -1184,6 +1202,21 @@ def test_rad_entry_evaluates_to_the_radiance_engine(tmp_path: Path) -> None:
     evaluated = _evaluate_rad(tmp_path, _recipe())
     assert evaluated.engine == Engine.RADIANCE
     assert evaluated.cmd.startswith("docker run --init --rm")
+    assert evaluated.cmd.endswith(f"--config {CONTAINER_CONFIG_PATH}")
+
+
+def test_rad_entry_config_names_the_entry_id(tmp_path: Path) -> None:
+    evaluated = _evaluate_rad(tmp_path, _recipe())
+    assert list(_rad_config(evaluated)["models"]) == ["qwen3-8-27b-mxfp4"]
+
+
+def test_rad_entry_cmd_mounts_its_config_file(tmp_path: Path) -> None:
+    evaluated = _evaluate_rad(tmp_path, _recipe())
+    assert evaluated.radiance_config_path == tmp_path / "radiance" / "qwen3-8-27b-mxfp4.yaml"
+    assert (
+        f"-v {tmp_path / 'radiance' / 'qwen3-8-27b-mxfp4.yaml'}:{CONTAINER_CONFIG_PATH}:ro"
+        in evaluated.cmd
+    )
 
 
 def test_rad_entry_knobs_prefer_override_over_recipe_over_option(tmp_path: Path) -> None:
@@ -1192,7 +1225,7 @@ def test_rad_entry_knobs_prefer_override_over_recipe_over_option(tmp_path: Path)
             tp=2,
             max_model_len=16384,
             max_num_seqs=16,
-            kv_cache_dtype="bf16",
+            kv_cache_dtype=KvCacheDtype.BF16,
             gpu_headroom_mib=128,
         )
     )
@@ -1205,26 +1238,28 @@ def test_rad_entry_knobs_prefer_override_over_recipe_over_option(tmp_path: Path)
     assert evaluated.radiance.tp == 4
     assert evaluated.radiance.max_model_len == 8192
     assert evaluated.radiance.max_num_seqs == 16
-    assert evaluated.radiance.kv_cache_dtype == "bf16"
+    assert evaluated.radiance.kv_cache_dtype == KvCacheDtype.BF16
     assert evaluated.radiance.gpu_headroom_mib == 128
 
 
 def test_rad_entry_kv_cache_dtype_follows_the_cascade(tmp_path: Path) -> None:
-    recipe = _recipe(radiance=RadianceRecipe(kv_cache_dtype="bf16"))
+    recipe = _recipe(radiance=RadianceRecipe(kv_cache_dtype=KvCacheDtype.BF16))
     service_value = _evaluate_rad(tmp_path, _recipe())
     recipe_value = _evaluate_rad(tmp_path, recipe)
     override_value = _evaluate_rad(
         tmp_path,
         recipe,
-        overrides={"radiance": {"kv_cache_dtype": "fp8_v4"}},
+        overrides={"radiance": {"kv_cache_dtype": "fp8"}},
     )
     assert service_value.radiance is not None
     assert recipe_value.radiance is not None
     assert override_value.radiance is not None
-    assert service_value.radiance.kv_cache_dtype == "fp8"
-    assert recipe_value.radiance.kv_cache_dtype == "bf16"
-    assert override_value.radiance.kv_cache_dtype == "fp8_v4"
-    assert "--kv-cache-dtype fp8_v4" in override_value.cmd
+    assert service_value.radiance.kv_cache_dtype == KvCacheDtype.I8
+    assert recipe_value.radiance.kv_cache_dtype == KvCacheDtype.BF16
+    assert override_value.radiance.kv_cache_dtype == KvCacheDtype.FP8
+    assert _rad_model(service_value)["kv-cache-dtype"] == "i8"
+    assert _rad_model(recipe_value)["kv-cache-dtype"] == "bf16"
+    assert _rad_model(override_value)["kv-cache-dtype"] == "fp8"
 
 
 def test_rad_entry_tp_follows_the_cascade(tmp_path: Path) -> None:
@@ -1242,7 +1277,13 @@ def test_rad_entry_tp_follows_the_cascade(tmp_path: Path) -> None:
     assert service_value.radiance.tp == 1
     assert recipe_value.radiance.tp == 2
     assert override_value.radiance.tp == 4
-    assert "--tp 4" in override_value.cmd
+    assert _rad_model(override_value)["tp"] == 4
+
+
+def test_rad_entry_extra_config_lands_in_the_config_file(tmp_path: Path) -> None:
+    recipe = _recipe(radiance=RadianceRecipe(extra_config={"prefix-cache-mib": 1024}))
+    evaluated = _evaluate_rad(tmp_path, recipe)
+    assert _rad_model(evaluated)["prefix-cache-mib"] == 1024
 
 
 def test_rad_entry_max_model_len_lands_in_ctx_size(tmp_path: Path) -> None:
@@ -1255,7 +1296,7 @@ def test_rad_entry_max_model_len_zero_uses_model_training_context(tmp_path: Path
     recipe = _recipe(radiance=RadianceRecipe(max_model_len=0))
     evaluated = _evaluate_rad(tmp_path, recipe)
     assert evaluated.ctx_size == 0
-    assert "--max-model-len 0" in evaluated.cmd
+    assert _rad_model(evaluated)["max-model-len"] == 0
 
 
 def test_rad_entry_ignores_llama_server_recipe_fields(tmp_path: Path) -> None:
@@ -1276,11 +1317,12 @@ def test_rad_entry_ignores_llama_server_recipe_fields(tmp_path: Path) -> None:
 
 
 def test_rad_entry_ignores_the_llama_server_kv_cache_vocabulary(tmp_path: Path) -> None:
-    recipe = _recipe(kv_cache="q4_0", radiance=RadianceRecipe(kv_cache_dtype="fp8"))
+    recipe = _recipe(kv_cache="q4_0", radiance=RadianceRecipe(kv_cache_dtype=KvCacheDtype.FP8))
     evaluated = _evaluate_rad(tmp_path, recipe)
     assert evaluated.kv_cache is None
     assert "q4_0" not in evaluated.cmd
-    assert "--kv-cache-dtype fp8" in evaluated.cmd
+    assert "q4_0" not in str(evaluated.radiance_config)
+    assert _rad_model(evaluated)["kv-cache-dtype"] == "fp8"
 
 
 def test_invalid_radiance_override_skips_only_that_entry(tmp_path: Path) -> None:
@@ -1314,7 +1356,7 @@ def test_llama_server_entry_is_unchanged_by_the_engine_branch(tmp_path: Path) ->
     recipe = _recipe(
         parallel=2,
         ctx_size=4096,
-        radiance=RadianceRecipe(tp=4, kv_cache_dtype="fp8"),
+        radiance=RadianceRecipe(tp=4, kv_cache_dtype=KvCacheDtype.FP8),
     )
     files = detect_file_sets(_entry())[0]
     evaluated = evaluate_recipe(

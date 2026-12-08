@@ -20,6 +20,37 @@ corrected — radiance has `--kv-cache-dtype`, so the kv cache is a tunable on
 both engines with separate vocabularies — and the t-9xp8ik dependency in §"The
 dependency on t-9xp8ik" and §7 is restated against landed code.
 
+Revision note (2026-12-08, `plan-060-radiance-config-file`): the engine
+changed under us. Radiance 2.0.0 (2026-11-14) takes its settings from a YAML
+file named by `--config` and **refuses every other command-line argument**, so
+§4's generated command (the 1.x flag line) and the kv-cache vocabulary in §3
+are both wrong as written. The decision this ADR records — radiance is an
+engine kind inside the llama-swap plugin, one container per model, llama-swap
+owning the lifecycle — stands; the container is configured differently:
+
+* The command's only argument after the image is `--config
+  /etc/radiance/radiance.yaml`. The file is generated per model, written
+  beside `config.yaml` (`<llama-swap data dir>/radiance/<entry_id>.yaml`) and
+  mounted read-only.
+* The knobs ride in that file, not in the command. The entry carries a hash
+  of the file's content (`radiance_config_hash`) so a knob change changes
+  `config.yaml`, which is what makes llama-swap reload and restart the
+  container.
+* The `models:` key of the file is the llama-swap config key (`entry_id`):
+  it is the model id a request carries, and llama-swap forwards it upstream
+  unchanged.
+* The kv-cache dtype vocabulary is now `bf16 | i8 | i6r | i4r | fp8`. The two
+  packed caches (`fp8_v4`, `k6_v4`) are refused by the engine, and `fp8` is
+  GLM-5.3's latent cache and DeepSeek-V4.1's compressed latent rather than a
+  general 8-bit cache; `i8` is the 8-bit cache every model serves, and the
+  default moved to it.
+* The escape hatch that was `extra_flags` (raw command-line flags) is now
+  `extra_config`: the YAML keys of the model's entry.
+
+The one-model file keeps the behaviour §6 relies on: radiance loads a
+one-model file's model before it opens the listener, so llama-swap's health
+check still gates on the load.
+
 ## Context
 
 ### The reversal

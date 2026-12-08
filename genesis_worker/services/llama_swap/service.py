@@ -481,7 +481,8 @@ class LlamaSwapService(InferenceService):
                 stop_grace_s=radiance_options.stop_grace_s,
                 check_endpoint=radiance_options.check_endpoint,
                 extra_docker_args=tuple(radiance_options.extra_docker_args),
-                extra_flags=tuple(radiance_options.extra_flags),
+                extra_config=dict(radiance_options.extra_config),
+                config_dir=self._config_path.parent / "radiance",
             )
         return BuildOptions(
             repo_root=self._ctx.repo_root,

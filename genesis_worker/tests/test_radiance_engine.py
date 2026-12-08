@@ -1,4 +1,4 @@
-"""Tests for radiance engine detection and command rendering."""
+"""Tests for radiance engine detection, config rendering and command rendering."""
 
 from __future__ import annotations
 
@@ -6,25 +6,53 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from genesis_worker.services.llama_swap.engines import Engine, engine_for_file
 from genesis_worker.services.llama_swap.options import RadianceOptions
 from genesis_worker.services.llama_swap.radiance import (
+    CONTAINER_CONFIG_PATH,
+    KvCacheDtype,
     RadianceSettings,
+    config_path_for,
     render_radiance_cmd,
+    render_radiance_config,
     resolve_group_gids,
 )
 from genesis_worker.services.llama_swap.recipes import RadianceRecipe
+
+CONFIG_DIR = Path("/var/lib/genesis/llama-swap/radiance")
 
 
 def _settings(**overrides: object) -> RadianceSettings:
     values: dict[str, object] = {
         "image_ref": "stilldeadcode/radiance:latest",
         "group_gids": (("render", "992"), ("video", "44")),
+        "config_dir": CONFIG_DIR,
     }
     values.update(overrides)
     return RadianceSettings(**values)  # type: ignore[arg-type]
+
+
+def _config(**overrides: object) -> dict:
+    text = render_radiance_config(
+        _settings(**overrides),
+        "qwen3-8-27b-mxfp4",
+        "/models/qwen3.8-27b-mxfp4.rad",
+    )
+    document = yaml.safe_load(text)
+    assert isinstance(document, dict)
+    return document
+
+
+def _cmd(**overrides: object) -> str:
+    return render_radiance_cmd(
+        _settings(**overrides),
+        "/host/model.rad",
+        "/models/model.rad",
+        CONFIG_DIR / "qwen3-8-27b-mxfp4.yaml",
+    )
 
 
 def test_max_model_len_zero_is_valid_in_recipe_and_options() -> None:
@@ -89,65 +117,144 @@ def test_resolve_group_gids_returns_empty_when_getent_missing(
     assert resolve_group_gids(("render", "video")) == ()
 
 
-def test_render_radiance_cmd_contains_docker_run_and_model_mount() -> None:
+# ---------------------------------------------------------------------------
+# The kv-cache dtype vocabulary
+# ---------------------------------------------------------------------------
+
+
+def test_kv_cache_dtype_vocabulary_is_the_one_radiance_serves() -> None:
+    assert [member.value for member in KvCacheDtype] == ["bf16", "i8", "i6r", "i4r", "fp8"]
+
+
+def test_kv_cache_dtype_defaults_to_i8() -> None:
+    assert RadianceOptions().kv_cache_dtype == KvCacheDtype.I8
+    assert _settings().kv_cache_dtype == KvCacheDtype.I8
+
+
+def test_kv_cache_dtype_rejects_the_packed_caches() -> None:
+    with pytest.raises(ValidationError):
+        RadianceRecipe(kv_cache_dtype="fp8_v4")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        RadianceOptions(kv_cache_dtype="k6_v4")  # type: ignore[arg-type]
+
+
+def test_every_kv_cache_dtype_has_a_hint() -> None:
+    for member in KvCacheDtype:
+        assert member.hint
+
+
+# ---------------------------------------------------------------------------
+# The config file
+# ---------------------------------------------------------------------------
+
+
+def test_config_names_the_model_under_models() -> None:
+    document = _config()
+    assert list(document["models"]) == ["qwen3-8-27b-mxfp4"]
+    assert document["models"]["qwen3-8-27b-mxfp4"]["model"] == "/models/qwen3.8-27b-mxfp4.rad"
+
+
+def test_config_carries_the_server_and_memory_levels() -> None:
+    document = _config(container_port=8000, gpu_headroom_mib=96)
+    assert document["server"] == {"host": "0.0.0.0", "port": 8000}
+    assert document["memory"] == {"gpu-headroom-mib": 96}
+
+
+def test_config_carries_the_knobs() -> None:
+    model = _config(tp=2, max_num_seqs=16, max_model_len=131072)["models"]["qwen3-8-27b-mxfp4"]
+    assert model["tp"] == 2
+    assert model["max-num-seqs"] == 16
+    assert model["max-model-len"] == 131072
+
+
+def test_config_carries_the_kv_cache_dtype_as_a_plain_string() -> None:
+    model = _config(kv_cache_dtype=KvCacheDtype.I8)["models"]["qwen3-8-27b-mxfp4"]
+    assert model["kv-cache-dtype"] == "i8"
+
+
+def test_config_merges_the_extra_config_into_the_model() -> None:
+    model = _config(extra_config={"prefix-cache-mib": 1024})["models"]["qwen3-8-27b-mxfp4"]
+    assert model["prefix-cache-mib"] == 1024
+
+
+def test_config_extra_config_wins_over_a_managed_key() -> None:
+    model = _config(extra_config={"tp": 8})["models"]["qwen3-8-27b-mxfp4"]
+    assert model["tp"] == 8
+
+
+def test_config_carries_no_level_radiance_does_not_know() -> None:
+    document = _config()
+    assert set(document) == {"server", "memory", "models"}
+
+
+def test_config_path_is_the_entry_id_under_the_config_dir() -> None:
+    assert config_path_for(_settings(), "qwen3-8-27b-mxfp4") == (
+        CONFIG_DIR / "qwen3-8-27b-mxfp4.yaml"
+    )
+
+
+def test_config_path_needs_a_config_dir() -> None:
+    with pytest.raises(ValueError):
+        config_path_for(_settings(config_dir=None), "qwen3-8-27b-mxfp4")
+
+
+# ---------------------------------------------------------------------------
+# The command
+# ---------------------------------------------------------------------------
+
+
+def test_cmd_contains_docker_run_and_model_mount() -> None:
     cmd = render_radiance_cmd(
         _settings(),
         Path("/models/qwen3.8-27b-mxfp4.rad"),
         "/models/qwen3.8-27b-mxfp4.rad",
+        CONFIG_DIR / "qwen3-8-27b-mxfp4.yaml",
     )
     assert cmd.startswith("docker run --init --rm")
     assert "-v /models/qwen3.8-27b-mxfp4.rad:/models/qwen3.8-27b-mxfp4.rad:ro" in cmd
 
 
-def test_render_radiance_cmd_uses_numeric_group_ids() -> None:
-    cmd = render_radiance_cmd(_settings(), "/host/model.rad", "/models/model.rad")
+def test_cmd_mounts_the_config_file() -> None:
+    cmd = _cmd()
+    assert f"-v {CONFIG_DIR / 'qwen3-8-27b-mxfp4.yaml'}:{CONTAINER_CONFIG_PATH}:ro" in cmd
+
+
+def test_cmd_passes_only_the_config_to_radiance() -> None:
+    cmd = _cmd()
+    assert cmd.endswith(f"--config {CONTAINER_CONFIG_PATH}")
+    assert "--model" not in cmd
+    assert "--tp" not in cmd
+    assert "--max-num-seqs" not in cmd
+    assert "--max-model-len" not in cmd
+    assert "--kv-cache-dtype" not in cmd
+    assert "--gpu-headroom-mib" not in cmd
+
+
+def test_cmd_uses_numeric_group_ids() -> None:
+    cmd = _cmd()
     assert "--group-add 992" in cmd
     assert "--group-add 44" in cmd
     assert "--group-add render" not in cmd
 
 
-def test_render_radiance_cmd_has_no_shell_metacharacters() -> None:
-    cmd = render_radiance_cmd(_settings(), "/host/model.rad", "/models/model.rad")
+def test_cmd_has_no_shell_metacharacters() -> None:
+    cmd = _cmd()
     for metacharacter in ("$(", ")", "|", ";", "&&", "`"):
         assert metacharacter not in cmd
 
 
-def test_render_radiance_cmd_uses_rocr_visible_devices_only() -> None:
-    cmd = render_radiance_cmd(_settings(), "/host/model.rad", "/models/model.rad")
+def test_cmd_uses_rocr_visible_devices_only() -> None:
+    cmd = _cmd()
     assert "-e ROCR_VISIBLE_DEVICES=0" in cmd
     assert "HIP_VISIBLE_DEVICES" not in cmd
 
 
-def test_render_radiance_cmd_publishes_port_and_binds_container_port() -> None:
-    cmd = render_radiance_cmd(_settings(), "/host/model.rad", "/models/model.rad")
+def test_cmd_publishes_port_and_binds_container_port() -> None:
+    cmd = _cmd()
     assert "-p ${PORT}:8000" in cmd
-    assert "--port 8000" in cmd
 
 
-def test_render_radiance_cmd_renders_tp_flag() -> None:
-    cmd = render_radiance_cmd(_settings(tp=2), "/host/model.rad", "/models/model.rad")
-    assert "--tp 2" in cmd
-
-
-def test_render_radiance_cmd_renders_kv_cache_dtype_flag() -> None:
-    cmd = render_radiance_cmd(
-        _settings(kv_cache_dtype="fp8_v4"), "/host/model.rad", "/models/model.rad"
-    )
-    assert "--kv-cache-dtype fp8_v4" in cmd
-
-
-def test_render_radiance_cmd_renders_max_model_len_and_max_num_seqs() -> None:
-    cmd = render_radiance_cmd(
-        _settings(max_model_len=32768, max_num_seqs=8),
-        "/host/model.rad",
-        "/models/model.rad",
-    )
-    assert "--max-model-len 32768" in cmd
-    assert "--max-num-seqs 8" in cmd
-
-
-def test_render_radiance_cmd_renders_gpu_headroom_flag() -> None:
-    cmd = render_radiance_cmd(
-        _settings(gpu_headroom_mib=96), "/host/model.rad", "/models/model.rad"
-    )
-    assert "--gpu-headroom-mib 96" in cmd
+def test_cmd_keeps_the_extra_docker_args() -> None:
+    cmd = _cmd(extra_docker_args=("--shm-size", "16g"))
+    assert "--shm-size" in cmd
+    assert "16g" in cmd

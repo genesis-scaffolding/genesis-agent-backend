@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from typing import Any
 
 from pydantic import BaseModel, Field
 
 from ...contracts.host import ComputeDevice
 from ...utils.installables import InstallableRecord
+from .radiance import KvCacheDtype
 
 
 class RadianceOptions(BaseModel):
@@ -20,14 +21,16 @@ class RadianceOptions(BaseModel):
     tp: int = Field(default=1, ge=1)
     max_model_len: int = Field(default=32768, ge=0)
     max_num_seqs: int = Field(default=8, ge=1)
-    kv_cache_dtype: Literal["bf16", "fp8", "fp8_v4", "k6_v4"] = "fp8"
+    kv_cache_dtype: KvCacheDtype = KvCacheDtype.I8
     gpu_headroom_mib: int = Field(default=96, ge=0)
     ttl_s: int = Field(default=0, ge=0)
     unload_timeout_s: int = Field(default=90, ge=0)
     stop_grace_s: int = Field(default=60, ge=0)
     check_endpoint: str = "/v1/models"
     extra_docker_args: list[str] = Field(default_factory=list)
-    extra_flags: list[str] = Field(default_factory=list)
+    # Radiance settings this plugin does not model, as the YAML keys of the
+    # model's entry (e.g. {"prefix-cache-mib": 1024}).
+    extra_config: dict[str, Any] = Field(default_factory=dict)
 
 
 class LlamaSwapOptions(BaseModel):
