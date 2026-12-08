@@ -482,6 +482,9 @@ recipes:
   # One R9700 (31.86 GiB VRAM) holds the 19 GiB container, so the context
   # bound and the sequence count are the one-card values, not upstream's
   # two-card row (--tp 2 --max-num-seqs 32 --max-model-len 200000).
+  # The kv cache is i8, the 8-bit cache every model serves: radiance's fp8
+  # is GLM-5.3's latent cache and DeepSeek-V4.1's compressed latent, not a
+  # general 8-bit cache.
   # ---------------------------------------------------------------------
   radiance-qwen3-8-27b-mxfp4:
     match: "qwen3.8-27b-mxfp4"
@@ -490,5 +493,5 @@ recipes:
       tp: 1
       max_model_len: 32768
       max_num_seqs: 8
-      kv_cache_dtype: fp8
+      kv_cache_dtype: i8
       gpu_headroom_mib: 96

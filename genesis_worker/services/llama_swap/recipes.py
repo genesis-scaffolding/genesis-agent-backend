@@ -9,13 +9,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import yaml
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from ...contracts.host import ComputeDevice
 from .engines import Engine
+from .radiance import KvCacheDtype
 
 BUNDLED_RECIPES_PATH = Path(__file__).parent / "data" / "recipes.yaml"
 
@@ -34,9 +35,11 @@ class RadianceRecipe(BaseModel):
     tp: int | None = Field(default=None, ge=1)
     max_model_len: int | None = Field(default=None, ge=0)
     max_num_seqs: int | None = Field(default=None, ge=1)
-    kv_cache_dtype: Literal["bf16", "fp8", "fp8_v4", "k6_v4"] | None = None
+    kv_cache_dtype: KvCacheDtype | None = None
     gpu_headroom_mib: int | None = Field(default=None, ge=0)
-    extra_flags: list[str] = Field(default_factory=list)
+    # Radiance settings this plugin does not model, as the YAML keys of the
+    # model's entry.
+    extra_config: dict[str, Any] = Field(default_factory=dict)
 
 
 class RecipesStore:

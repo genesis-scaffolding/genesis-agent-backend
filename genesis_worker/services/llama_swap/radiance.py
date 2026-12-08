@@ -1,14 +1,62 @@
-"""Radiance engine settings and container command rendering."""
+"""Radiance engine settings, config file rendering and container command rendering."""
 
 from __future__ import annotations
 
 import shlex
 import subprocess
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
+from typing import Any
+
+import yaml
 
 RADIANCE_INSTALLABLE_NAME = "radiance"
+
+# Where the generated radiance file is mounted inside the container.
+CONTAINER_CONFIG_PATH = "/etc/radiance/radiance.yaml"
+
+
+class KvCacheDtype(StrEnum):
+    """The KV cache dtypes radiance serves (its ``kv-cache-dtype`` values)."""
+
+    BF16 = "bf16"
+    I8 = "i8"
+    I6R = "i6r"
+    I4R = "i4r"
+    FP8 = "fp8"
+
+    @property
+    def hint(self) -> str:
+        """One line on what the dtype is and who serves it."""
+        return KV_CACHE_DTYPE_HINTS[self]
+
+
+def _represent_dtype(dumper, data):
+    return dumper.represent_str(data.value)
+
+
+# A recipe body keeps the enum instance, which SafeDumper cannot represent.
+yaml.add_representer(KvCacheDtype, _represent_dtype, Dumper=yaml.SafeDumper)
+
+
+KV_CACHE_DTYPE_HINTS: dict[KvCacheDtype, str] = {
+    KvCacheDtype.BF16: "the default cache, 2 bytes an element. Every model serves it.",
+    KvCacheDtype.I8: (
+        "int8 K and V, one scale per token and head. Half what a token of context "
+        "costs. The standard kernel rows serve it."
+    ),
+    KvCacheDtype.I6R: (
+        "the rotated int6 cache, 3/4 of i8's bytes. Needs a plugin that serves it "
+        "(the GLM plugin does)."
+    ),
+    KvCacheDtype.I4R: "the rotated int4 cache, half of i8's bytes. Needs a plugin that serves it.",
+    KvCacheDtype.FP8: (
+        "E4M3. GLM-5.3's latent cache and DeepSeek-V4.1's compressed latent. Not the "
+        "general 8-bit cache: Qwen3.8 does not serve it."
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -23,14 +71,19 @@ class RadianceSettings:
     tp: int = 1
     max_model_len: int = 32768
     max_num_seqs: int = 8
-    kv_cache_dtype: str = "fp8"
+    kv_cache_dtype: KvCacheDtype = KvCacheDtype.I8
     gpu_headroom_mib: int = 96
     ttl_s: int = 0
     unload_timeout_s: int = 90
     stop_grace_s: int = 60
     check_endpoint: str = "/v1/models"
     extra_docker_args: tuple[str, ...] = ()
-    extra_flags: tuple[str, ...] = ()
+    # Radiance settings this plugin does not model, as the YAML keys of the
+    # model's entry (e.g. {"prefix-cache-mib": 1024}).
+    extra_config: Mapping[str, Any] = field(default_factory=dict)
+    # Where the generated radiance file is written on the host.
+    config_dir: Path | None = None
+    config_container_path: str = CONTAINER_CONFIG_PATH
 
 
 def resolve_group_gids(names: Iterable[str]) -> tuple[tuple[str, str], ...]:
@@ -60,15 +113,53 @@ def container_model_path(filename: str) -> str:
     return f"/models/{Path(filename).name}"
 
 
+def config_path_for(settings: RadianceSettings, entry_id: str) -> Path:
+    """The host path of the radiance file that configures one model."""
+    if settings.config_dir is None:
+        raise ValueError("radiance config_dir is not set")
+    return settings.config_dir / f"{entry_id}.yaml"
+
+
+def render_radiance_config(
+    settings: RadianceSettings,
+    model_id: str,
+    model_container_path: Path | str,
+) -> str:
+    """Render the radiance YAML file that configures one model.
+
+    Radiance takes its settings from this file and nothing else: the entry
+    under ``models`` names the model id requests carry, so it is the id
+    llama-swap forwards upstream (the config key).
+    """
+    model: dict[str, Any] = {
+        "model": str(model_container_path),
+        "tp": settings.tp,
+        "max-num-seqs": settings.max_num_seqs,
+        "max-model-len": settings.max_model_len,
+        "kv-cache-dtype": str(settings.kv_cache_dtype),
+    }
+    model.update(settings.extra_config)
+    document: dict[str, Any] = {
+        "server": {"host": "0.0.0.0", "port": settings.container_port},
+        "memory": {"gpu-headroom-mib": settings.gpu_headroom_mib},
+        "models": {model_id: model},
+    }
+    return yaml.safe_dump(document, sort_keys=False, default_flow_style=False)
+
+
 def render_radiance_cmd(
     settings: RadianceSettings,
     model_host_path: Path | str,
     model_container_path: Path | str,
+    config_host_path: Path | str,
 ) -> str:
-    """Render the docker command that starts one radiance model."""
-    host_path = str(model_host_path)
-    container_path = str(model_container_path)
-    mount = f"{host_path}:{container_path}:ro"
+    """Render the docker command that starts one radiance model.
+
+    The container's only argument is the config file: radiance refuses every
+    other command-line argument, so the settings ride in the mounted file.
+    """
+    mount = f"{model_host_path}:{model_container_path}:ro"
+    config_mount = f"{config_host_path}:{settings.config_container_path}:ro"
 
     sections = [
         "docker run --init --rm \\",
@@ -85,30 +176,25 @@ def render_radiance_cmd(
             "  --ulimit memlock=-1:-1 \\",
             f"  -e ROCR_VISIBLE_DEVICES={settings.gpu_index} \\",
             f"  -v {shlex.quote(mount)} \\",
+            f"  -v {shlex.quote(config_mount)} \\",
         ]
     )
     for arg in settings.extra_docker_args:
         sections.append(f"  {shlex.quote(arg)} \\")
     sections.append(f"  {shlex.quote(settings.image_ref)} \\")
-    sections.append(f"  --model {shlex.quote(container_path)} \\")
-    sections.append("  --host 0.0.0.0 \\")
-    sections.append(f"  --port {settings.container_port} \\")
-    sections.append(f"  --tp {settings.tp} \\")
-    sections.append(f"  --max-num-seqs {settings.max_num_seqs} \\")
-    sections.append(f"  --max-model-len {settings.max_model_len} \\")
-    sections.append(f"  --kv-cache-dtype {settings.kv_cache_dtype} \\")
-    gpu_suffix = " \\" if settings.extra_flags else ""
-    sections.append(f"  --gpu-headroom-mib {settings.gpu_headroom_mib}{gpu_suffix}")
-    for index, flag in enumerate(settings.extra_flags):
-        suffix = " \\" if index < len(settings.extra_flags) - 1 else ""
-        sections.append(f"  {flag}{suffix}")
+    sections.append(f"  --config {shlex.quote(settings.config_container_path)}")
     return "\n".join(sections)
 
 
 __all__ = [
+    "CONTAINER_CONFIG_PATH",
+    "KV_CACHE_DTYPE_HINTS",
     "RADIANCE_INSTALLABLE_NAME",
+    "KvCacheDtype",
     "RadianceSettings",
+    "config_path_for",
     "container_model_path",
     "render_radiance_cmd",
+    "render_radiance_config",
     "resolve_group_gids",
 ]

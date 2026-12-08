@@ -12,11 +12,15 @@ from pathlib import Path
 from typing import Any
 
 import streamlit as st
+import yaml
 
 from genesis_worker.contracts.host import ComputeDevice, CpuDevice, GpuDevice
 from genesis_worker.services.llama_swap.engines import Engine
 from genesis_worker.services.llama_swap.generate_config import EvaluatedConfig, FieldSource
-from genesis_worker.services.llama_swap.radiance import container_model_path
+from genesis_worker.services.llama_swap.radiance import (
+    KvCacheDtype,
+    container_model_path,
+)
 
 SERVICE_NAME = "llama_swap"
 
@@ -50,6 +54,22 @@ def _coerce_device(raw: Any) -> ComputeDevice | None:
                 return None
         return CpuDevice()
     return None
+
+
+def _parse_extra_config(text: str) -> dict[str, Any] | None:
+    """Parse the extra radiance config block. None when it is not a mapping."""
+    raw = (text or "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = yaml.safe_load(raw)
+    except yaml.YAMLError:
+        return None
+    if parsed is None:
+        return {}
+    if not isinstance(parsed, dict):
+        return None
+    return {str(key): value for key, value in parsed.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -181,8 +201,10 @@ def _render_radiance_effective(cfg: EvaluatedConfig) -> None:
         ("unloadTimeout", str(settings.unload_timeout_s), ""),
         ("checkEndpoint", settings.check_endpoint, ""),
     ]
-    if settings.extra_flags:
-        rows.append(("Extra flags", " ".join(settings.extra_flags), source("extra_flags")))
+    if settings.extra_config:
+        rows.append(
+            ("Extra config", ", ".join(sorted(settings.extra_config)), source("extra_config"))
+        )
 
     st.dataframe(
         [{"Field": k, "Value": v, "Source": badge} for k, v, badge in rows],
@@ -255,7 +277,7 @@ def _render_radiance_override_form(
         )
         numeric_override("TP", "tp", settings.tp, 1, widget_key="radiance-tp")
 
-        dtype_options = ["(use cascade)", "bf16", "fp8", "fp8_v4", "k6_v4"]
+        dtype_options = ["(use cascade)", *[member.value for member in KvCacheDtype]]
         current_dtype = str(current_block.get("kv_cache_dtype", settings.kv_cache_dtype))
         if current_dtype not in dtype_options:
             dtype_options.append(current_dtype)
@@ -264,7 +286,7 @@ def _render_radiance_override_form(
             dtype_options,
             index=dtype_options.index(current_dtype),
             key=f"ov-{entry_id}-radiance-kv",
-            help=("fp8_v4 and k6_v4 are accepted only by Qwen3.8-27B and Qwen3.8-Flash-Next."),
+            help="\n\n".join(f"{m.value}: {m.hint}" for m in KvCacheDtype),
         )
         if dtype_choice != "(use cascade)" and (
             "kv_cache_dtype" in current_block or dtype_choice != settings.kv_cache_dtype
@@ -279,19 +301,19 @@ def _render_radiance_override_form(
             widget_key="radiance-gpu-headroom",
         )
 
-        raw_extra = current_block.get("extra_flags")
-        current_extra = raw_extra if isinstance(raw_extra, list) else list(settings.extra_flags)
+        raw_extra = current_block.get("extra_config")
+        current_extra = raw_extra if isinstance(raw_extra, dict) else dict(settings.extra_config)
         extra_value = st.text_area(
-            "Extra radiance flags (one per line)",
-            value="\n".join(str(flag) for flag in current_extra),
-            key=f"ov-{entry_id}-radiance-ef",
+            "Extra radiance config (YAML mapping)",
+            value=yaml.safe_dump(dict(current_extra), sort_keys=False) if current_extra else "",
+            key=f"ov-{entry_id}-radiance-ec",
             height=100,
         )
-        extra_flags = [line.strip() for line in (extra_value or "").splitlines() if line.strip()]
-        if extra_flags and (
-            "extra_flags" in current_block or extra_flags != list(settings.extra_flags)
-        ):
-            new_block["extra_flags"] = extra_flags
+        extra_config = _parse_extra_config(extra_value)
+        if extra_config is None:
+            st.error("Extra radiance config must be a YAML mapping.")
+        elif "extra_config" in current_block or extra_config != dict(settings.extra_config):
+            new_block["extra_config"] = extra_config
 
         cols = st.columns([1, 1])
         with cols[0]:

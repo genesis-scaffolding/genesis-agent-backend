@@ -19,6 +19,7 @@ from genesis_worker.services.llama_swap.generate_config import (
     is_config_stale,
     read_generated_at,
 )
+from genesis_worker.services.llama_swap.radiance import KvCacheDtype
 from genesis_worker.services.llama_swap.recipes import BUNDLED_RECIPES_PATH
 from genesis_worker.settings import PathsSettings, Settings
 from genesis_worker.tests._factories import service_ctx
@@ -1134,6 +1135,24 @@ def test_build_options_carries_the_radiance_settings(
     assert options.radiance.gpu_index == 1
     assert options.radiance.tp == 2
     assert options.radiance.group_gids == (("render", "992"), ("video", "44"))
+    assert options.radiance.kv_cache_dtype == KvCacheDtype.I8
+    assert options.radiance.config_dir == svc.config_path.parent / "radiance"
+
+
+def test_build_options_carries_the_radiance_extra_config(tmp_path: Path) -> None:
+    svc = LlamaSwapService(
+        service_ctx(
+            tmp_path,
+            options={
+                "llama_server_variant": None,
+                "installables": [_radiance_record()],
+                "radiance": {"extra_config": {"prefix-cache-mib": 1024}},
+            },
+        )
+    )
+    options = svc._build_options()  # noqa: SLF001
+    assert options.radiance is not None
+    assert dict(options.radiance.extra_config) == {"prefix-cache-mib": 1024}
 
 
 def test_build_options_has_no_radiance_settings_without_the_record(
@@ -1180,5 +1199,5 @@ def test_bundled_radiance_recipe_matches_the_qwen38_mxfp4_model(tmp_path: Path) 
     assert config.radiance.tp == 1
     assert config.radiance.max_model_len == 32768
     assert config.radiance.max_num_seqs == 8
-    assert config.radiance.kv_cache_dtype == "fp8"
+    assert config.radiance.kv_cache_dtype == KvCacheDtype.I8
     assert config.radiance.gpu_headroom_mib == 96
