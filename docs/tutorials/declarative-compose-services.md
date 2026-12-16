@@ -93,6 +93,11 @@ options:
     default: "$media_vault_path/romm/roms"
     ui_label: ROMs directory
     ui_group: Storage
+  bios_dir:
+    type: path
+    default: "$media_vault_path/romm/bios"
+    ui_label: BIOS directory
+    ui_group: Storage
 ```
 
 ### The `images:` block
@@ -521,6 +526,11 @@ pre_start_hooks:
     gid: "$options.pgid"
     mode: "0o775"
   - kind: ensure_writable_dir
+    target: "$options.bios_dir"
+    uid: "$options.puid"
+    gid: "$options.pgid"
+    mode: "0o775"
+  - kind: ensure_writable_dir
     target: "$options.assets_dir"
     uid: "$options.puid"
     gid: "$options.pgid"
@@ -563,6 +573,7 @@ compose_template: |
         ROMM_AUTH_SECRET_KEY_FILE: "/romm/secrets/auth_secret"
       volumes:
         - $options.roms_dir:/romm/library/roms
+        - $options.bios_dir:/romm/library/bios
         - $options.assets_dir:/romm/assets
         - $options.resources_dir:/romm/resources
         - $state_dir/config:/romm/config
@@ -605,6 +616,11 @@ options:
     type: path
     default: "$media_vault_path/romm/roms"
     ui_label: ROMs directory
+    ui_group: Storage
+  bios_dir:
+    type: path
+    default: "$media_vault_path/romm/bios"
+    ui_label: BIOS directory
     ui_group: Storage
   assets_dir:
     type: path

@@ -93,10 +93,21 @@ images:
 # /romm/library/roms — the ROM collection inside ROMM's library. The
 # library root stays /romm/library; only the roms collection comes from
 # the vault, so UI uploads AND import scans read/write the same
-# media-vault directory. $options.assets_dir (save states and other
-# persistent assets) lands at /romm/assets and $options.resources_dir
-# (scrapped artwork and metadata) at /romm/resources. The config
-# directory is service state, not media: it stays in $state_dir/config.
+# media-vault directory. $options.bios_dir (default <media vault>/romm/bios)
+# is mounted at /romm/library/bios — the firmware/BIOS collection, the
+# sibling of roms under the library root. $options.assets_dir (save
+# states and other persistent assets) lands at /romm/assets and
+# $options.resources_dir (scrapped artwork and metadata) at
+# /romm/resources. The config directory is service state, not media: it
+# stays in $state_dir/config.
+#
+# Why bios needs its own mount: the image declares VOLUME /romm, so
+# Docker backs /romm with an anonymous volume whose root is root-owned.
+# /romm/library is a plain directory inside that volume, and the
+# non-root app container cannot create siblings of the roms bind mount
+# under it — a firmware upload (which writes /romm/library/bios/<platform>)
+# fails with EACCES. Mounting the bios collection from the vault, with an
+# ensure_writable_dir hook, makes it host-owned and writable like roms.
 
 # Every bind-mount target is created by the worker (as the host user)
 # before Docker sees them, so they are never root-owned. The JWT
@@ -106,6 +117,11 @@ images:
 pre_start_hooks:
   - kind: ensure_writable_dir
     target: "$options.roms_dir"
+    uid: "$options.puid"
+    gid: "$options.pgid"
+    mode: "0o775"
+  - kind: ensure_writable_dir
+    target: "$options.bios_dir"
     uid: "$options.puid"
     gid: "$options.pgid"
     mode: "0o775"
@@ -168,6 +184,9 @@ compose_template: |
         # The ROM collection: the vault's romm/roms is the library's
         # roms collection (the library root stays /romm/library).
         - $options.roms_dir:/romm/library/roms
+        # The firmware/BIOS collection: the vault's romm/bios is the
+        # library's bios collection (the sibling of roms under the root).
+        - $options.bios_dir:/romm/library/bios
         # Save states and other persistent assets.
         - $options.assets_dir:/romm/assets
         # Scrapped artwork and metadata.
@@ -214,6 +233,12 @@ options:
     default: "$media_vault_path/romm/roms"
     ui_label: ROMs directory
     ui_help: Host directory for ROM files (defaults to <media vault>/romm/roms)
+    ui_group: Storage
+  bios_dir:
+    type: path
+    default: "$media_vault_path/romm/bios"
+    ui_label: BIOS directory
+    ui_help: Host directory for firmware/BIOS files (defaults to <media vault>/romm/bios)
     ui_group: Storage
   assets_dir:
     type: path

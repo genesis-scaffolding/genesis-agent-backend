@@ -1319,6 +1319,9 @@ def test_romm_compose_template_resolves_placeholders(tmp_path: Path) -> None:
     # library's roms collection — not at the library root.
     assert f"{tmp_path}/media-vault/romm/roms:/romm/library/roms" in volumes
     assert f"{tmp_path}/media-vault/romm/roms:/romm/library" not in volumes
+    # $options.bios_dir -> <media vault>/romm/bios, mounted at the
+    # library's bios collection (the firmware upload target).
+    assert f"{tmp_path}/media-vault/romm/bios:/romm/library/bios" in volumes
 
 
 def test_romm_render_includes_options_and_dirs(tmp_path: Path) -> None:
@@ -1349,6 +1352,7 @@ def test_romm_render_includes_options_and_dirs(tmp_path: Path) -> None:
     # state/data dir-derived volume paths are concrete, not empty
     assert not re.search(r"^\s*- :/", rendered, re.MULTILINE)
     assert f"{tmp_path}/media-vault/romm/roms:/romm/library/roms" in rendered
+    assert f"{tmp_path}/media-vault/romm/bios:/romm/library/bios" in rendered
     assert f"{tmp_path}/media-vault/romm/assets:/romm/assets" in rendered
     assert f"{tmp_path}/media-vault/romm/resources:/romm/resources" in rendered
     assert f"{tmp_path}/state/db:/var/lib/postgresql/data" in rendered
@@ -1460,6 +1464,7 @@ def test_romm_declares_writable_dir_hooks_for_library_and_config(tmp_path: Path)
     targets = {h["target"]: h for h in hooks}
     assert set(targets) == {
         str(tmp_path / "media-vault" / "romm" / "roms"),
+        str(tmp_path / "media-vault" / "romm" / "bios"),
         str(tmp_path / "media-vault" / "romm" / "assets"),
         str(tmp_path / "media-vault" / "romm" / "resources"),
         str(tmp_path / "state" / "config"),
@@ -1472,12 +1477,13 @@ def test_romm_declares_writable_dir_hooks_for_library_and_config(tmp_path: Path)
 
 
 def test_romm_storage_options_default_under_the_romm_vault_dir(tmp_path: Path) -> None:
-    """The three storage options point into the vault's romm directory."""
+    """The storage options point into the vault's romm directory."""
     svc = load_service_spec(_DECLARATIVE_DIR / "romm.yaml", ctx=service_ctx(tmp_path, name="romm"))
     assert isinstance(svc, ComposeService)
     vault = tmp_path / "media-vault" / "romm"
     for name, leaf in (
         ("roms_dir", "roms"),
+        ("bios_dir", "bios"),
         ("assets_dir", "assets"),
         ("resources_dir", "resources"),
     ):
@@ -1488,16 +1494,17 @@ def test_romm_storage_options_default_under_the_romm_vault_dir(tmp_path: Path) -
 
 
 def test_romm_mounts_the_vault_roms_assets_and_resources(tmp_path: Path) -> None:
-    """The vault's roms, assets and resources are mounted; the library root is not."""
+    """The vault's roms, bios, assets and resources are mounted; the library root is not."""
     svc = load_service_spec(_DECLARATIVE_DIR / "romm.yaml", ctx=service_ctx(tmp_path, name="romm"))
     assert isinstance(svc, ComposeService)
     volumes = yaml.safe_load(svc.config.compose_template)["services"]["romm"]["volumes"]
     vault = tmp_path / "media-vault" / "romm"
     assert f"{vault / 'roms'}:/romm/library/roms" in volumes
+    assert f"{vault / 'bios'}:/romm/library/bios" in volumes
     assert f"{vault / 'assets'}:/romm/assets" in volumes
     assert f"{vault / 'resources'}:/romm/resources" in volumes
-    # Only the roms collection comes from the vault — the library root
-    # itself is not mapped.
+    # Only the roms and bios collections come from the vault — the
+    # library root itself is not mapped.
     assert f"{vault / 'roms'}:/romm/library" not in volumes
 
 
@@ -1523,6 +1530,7 @@ def test_romm_creates_its_bind_mount_targets_before_compose_up(
 
     targets = [
         tmp_path / "media-vault" / "romm" / "roms",
+        tmp_path / "media-vault" / "romm" / "bios",
         tmp_path / "media-vault" / "romm" / "assets",
         tmp_path / "media-vault" / "romm" / "resources",
         tmp_path / "state" / "config",

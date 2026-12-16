@@ -252,6 +252,7 @@ compose_template: |
         ROMM_FRONTEND: "1"
       volumes:
         - $options.roms_dir:/romm/library/roms
+        - $options.bios_dir:/romm/library/bios
         - $options.assets_dir:/romm/assets
         - $options.resources_dir:/romm/resources
         - $state_dir/config:/romm/config
@@ -284,6 +285,9 @@ options:  # app-tunable settings only — image identity is NOT here
   roms_dir:
     type: path
     default: "$media_vault_path/romm/roms"
+  bios_dir:
+    type: path
+    default: "$media_vault_path/romm/bios"
   assets_dir:
     type: path
     default: "$media_vault_path/romm/assets"
