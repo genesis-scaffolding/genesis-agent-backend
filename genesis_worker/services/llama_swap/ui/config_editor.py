@@ -352,7 +352,11 @@ def _render_radiance_override_form(
             key=f"ov-{entry_id}-radiance-effort",
         )
         effort_parsed = [part.strip() for part in effort_val.split(",") if part.strip()]
-        if "reasoning_effort" in current_overrides or effort_parsed != (cfg.reasoning_effort or []):
+        # Cleared input reverts to the recipe default (the key is dropped);
+        # a non-empty value that differs from the effective one overrides.
+        if effort_parsed and (
+            "reasoning_effort" in current_overrides or effort_parsed != (cfg.reasoning_effort or [])
+        ):
             top_level["reasoning_effort"] = effort_parsed
 
         cols = st.columns([1, 1])
@@ -575,7 +579,11 @@ def _render_override_form(
             key=f"ov-{entry_id}-effort",
         )
         effort_parsed = [part.strip() for part in effort_val.split(",") if part.strip()]
-        if "reasoning_effort" in current_overrides or effort_parsed != (cfg.reasoning_effort or []):
+        # Cleared input reverts to the recipe default (the key is dropped);
+        # a non-empty value that differs from the effective one overrides.
+        if effort_parsed and (
+            "reasoning_effort" in current_overrides or effort_parsed != (cfg.reasoning_effort or [])
+        ):
             new_overrides["reasoning_effort"] = effort_parsed
 
         # --- Chat Template File ---
