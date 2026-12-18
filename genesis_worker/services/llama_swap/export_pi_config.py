@@ -4,6 +4,11 @@ The exporter reads straight off the dataclass — there is no longer a
 fallback that parses the rendered llama-server cmd string with regexes.
 ``evaluate_all`` is the single source of truth for both the cmd
 written to ``config.yaml`` and the fields emitted here.
+
+The export also carries thinking-level metadata: reasoning models get a
+``thinkingLevelMap`` built from the entry's recorded ``reasoning_effort``
+vocabulary, or from :data:`DEFAULT_REASONING_VOCABULARY` when no
+vocabulary was recorded (recipe or override).
 """
 
 from __future__ import annotations
@@ -28,6 +33,16 @@ DEFAULT_MAX_TOKENS = 16384
 FALLBACK_PROVIDER_NAME = "llama-swap"
 
 INSTRUCT_TOKEN = "instruct"
+
+# Family-agnostic default accepted vocabulary, applied when a reasoning
+# model has no recorded vocabulary (recipe/override). pi labels; the
+# off-word is resolved against the template's accepted off-words in
+# :func:`_thinking_level_map`.
+DEFAULT_REASONING_VOCABULARY = ("off", "low", "high", "xhigh")
+
+# Template values that turn thinking off. pi's ``off``/``minimal`` map
+# onto whichever of these the vocabulary actually contains.
+_OFF_WORDS = ("none", "off", "minimal")
 
 
 def build_provider_from_configs(
@@ -60,7 +75,7 @@ def build_provider_from_configs(
                 "apiKey": "local",
                 "compat": {
                     "supportsDeveloperRole": False,
-                    "supportsReasoningEffort": False,
+                    "supportsReasoningEffort": True,
                     "maxTokensField": "max_tokens",
                 },
                 "models": models,
@@ -116,7 +131,7 @@ def write_models_json(target, provider: dict) -> bool:
 
 
 def _build_model(entry_id: str, cfg: EvaluatedConfig, *, prefix: str | None = None) -> dict:
-    return {
+    model: dict = {
         "id": f"{prefix}/{entry_id}" if prefix else entry_id,
         "name": f"{prefix}/{cfg.name}" if prefix else cfg.name,
         "input": ["text", "image"] if cfg.files.mmproj else ["text"],
@@ -128,6 +143,37 @@ def _build_model(entry_id: str, cfg: EvaluatedConfig, *, prefix: str | None = No
         "reasoning": _reasoning(entry_id, cfg),
         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
     }
+    level_map = _thinking_level_map(entry_id, cfg)
+    if level_map is not None:
+        model["thinkingLevelMap"] = level_map
+    return model
+
+
+def _thinking_level_map(entry_id: str, cfg: EvaluatedConfig) -> dict | None:
+    """Map pi's fixed ladder onto the model's accepted vocabulary.
+
+    Returns None (stay inert) when thinking is off for this model, or
+    when the vocabulary carries no off-word for the ``off``/``minimal``
+    levels to resolve to.
+    """
+    if not _reasoning(entry_id, cfg):
+        return None
+    vocabulary = cfg.reasoning_effort
+    if not vocabulary:
+        vocabulary = DEFAULT_REASONING_VOCABULARY
+    accepted = {str(v).lower() for v in vocabulary}
+    off_value = next((w for w in _OFF_WORDS if w in accepted), None)
+    if off_value is None:
+        return None
+    mapping = {"off": off_value, "minimal": off_value}
+    for level in ("low", "high", "xhigh"):
+        # Never "medium" (interpolated below), never "max" (pi clamps
+        # max->xhigh itself).
+        if level in accepted:
+            mapping[level] = level
+    if "medium" not in mapping and "high" in accepted:
+        mapping["medium"] = "high"
+    return mapping if len(mapping) > 2 else None
 
 
 def _context_window(cfg: EvaluatedConfig) -> int:
@@ -189,6 +235,7 @@ def _slug(name: str) -> str:
 __all__ = [
     "DEFAULT_BASE_URL",
     "DEFAULT_CONTEXT_WINDOW",
+    "DEFAULT_REASONING_VOCABULARY",
     "build_provider_for_catalog",
     "build_provider_from_configs",
     "write_models_json",

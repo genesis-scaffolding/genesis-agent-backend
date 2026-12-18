@@ -199,6 +199,11 @@ class EvaluatedConfig:
     cmd: str
 
     extra_flags: tuple[str, ...] = ()
+    # Accepted reasoning_effort values for this entry (recipe/override).
+    # Engine-agnostic core metadata consumed by the pi export only;
+    # ``None`` means no recorded vocabulary, the exporter applies its
+    # default. Never serialised into llama-swap's config.yaml.
+    reasoning_effort: list[str] | None = None
     ctx_size: int | None = None
     device: ComputeDevice | None = None
     # Env-var entries to set on the child process. Populated from
@@ -549,6 +554,10 @@ def evaluate_recipe(
     if reasoning_budget is None and default_recipe:
         reasoning_budget = default_recipe.reasoning_budget
 
+    reasoning_effort = ovr.get("reasoning_effort", recipe.reasoning_effort)
+    if reasoning_effort is None and default_recipe:
+        reasoning_effort = default_recipe.reasoning_effort
+
     reasoning_budget_message = ovr.get("reasoning_budget_message", recipe.reasoning_budget_message)
     if reasoning_budget_message is None and default_recipe:
         reasoning_budget_message = default_recipe.reasoning_budget_message
@@ -622,6 +631,7 @@ def evaluate_recipe(
         "reasoning_budget_message": _source_simple(
             ovr, recipe, default_recipe, "reasoning_budget_message"
         ),
+        "reasoning_effort": _source_simple(ovr, recipe, default_recipe, "reasoning_effort"),
         "chat_template_file": _source_simple(ovr, recipe, default_recipe, "chat_template_file"),
         "sampling": _source_recipe_only(ovr, recipe, "sampling"),
         "chat_template_kwargs": _source_recipe_only(ovr, recipe, "chat_template_kwargs"),
@@ -675,6 +685,7 @@ def evaluate_recipe(
         parallel=parallel,
         reasoning_budget=reasoning_budget,
         reasoning_budget_message=reasoning_budget_message,
+        reasoning_effort=reasoning_effort,
         chat_template_file=chat_template_file,
         sampling=sampling,
         chat_template_kwargs=chat_template_kwargs,
@@ -755,6 +766,10 @@ def _evaluate_radiance_recipe(
     config_path = config_path_for(settings, entry_id)
     config_text = render_radiance_config(settings, entry_id, model_path)
     cmd = render_radiance_cmd(settings, files.main, model_path, config_path)
+    # The core ``reasoning_effort`` field (a Recipe field, not a radiance
+    # one): top-level override key first, then the recipe. Radiance has no
+    # default-recipe layer, so unset stays None: the exporter default.
+    reasoning_effort = overrides.get("reasoning_effort", recipe.reasoning_effort)
     provenance = {
         "tp": tp_source,
         "max_model_len": max_model_len_source,
@@ -763,6 +778,11 @@ def _evaluate_radiance_recipe(
         "gpu_headroom_mib": gpu_headroom_mib_source,
         "extra_config": extra_config_source,
         "ctx_size": max_model_len_source,
+        "reasoning_effort": (
+            FieldSource.OVERRIDE
+            if "reasoning_effort" in overrides
+            else _source_simple(overrides, recipe, None, "reasoning_effort")
+        ),
     }
     return EvaluatedConfig(
         name=name,
@@ -778,6 +798,7 @@ def _evaluate_radiance_recipe(
         parallel=None,
         reasoning_budget=None,
         reasoning_budget_message=None,
+        reasoning_effort=reasoning_effort,
         chat_template_file=None,
         sampling={},
         chat_template_kwargs={},

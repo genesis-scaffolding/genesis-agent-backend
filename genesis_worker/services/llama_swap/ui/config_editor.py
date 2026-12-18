@@ -86,6 +86,27 @@ def _badge(source: FieldSource) -> str:
     }.get(source, "")
 
 
+def _effort_badge(cfg: EvaluatedConfig) -> str:
+    """Badge for the effective reasoning_effort row.
+
+    ``computed`` here means nothing was recorded (no recipe, no
+    override): the exporter's default vocabulary applies, so the badge
+    reads ``default (exporter)`` rather than the plain ``computed``.
+    """
+    source = cfg.provenance.get("reasoning_effort", FieldSource.COMPUTED)
+    if source == FieldSource.COMPUTED:
+        return "default (exporter)"
+    return _badge(source)
+
+
+def _effort_value(cfg: EvaluatedConfig) -> str:
+    return ", ".join(cfg.reasoning_effort) if cfg.reasoning_effort else "(default)"
+
+
+def _effort_rows(cfg: EvaluatedConfig) -> list[tuple[str, str, str]]:
+    return [("Reasoning effort", _effort_value(cfg), _effort_badge(cfg))]
+
+
 def _render_effective(cfg: EvaluatedConfig) -> None:
     if cfg.engine == Engine.RADIANCE:
         _render_radiance_effective(cfg)
@@ -154,6 +175,7 @@ def _render_effective(cfg: EvaluatedConfig) -> None:
                 _badge(cfg.provenance["extra_flags"]),
             )
         )
+    rows.extend(_effort_rows(cfg))
     if cfg.device is not None:
         rows.append(
             (
@@ -205,6 +227,7 @@ def _render_radiance_effective(cfg: EvaluatedConfig) -> None:
         rows.append(
             ("Extra config", ", ".join(sorted(settings.extra_config)), source("extra_config"))
         )
+    rows.extend(_effort_rows(cfg))
 
     st.dataframe(
         [{"Field": k, "Value": v, "Source": badge} for k, v, badge in rows],
@@ -227,6 +250,9 @@ def _render_radiance_override_form(
     raw_current = current_overrides.get("radiance")
     current_block = raw_current if isinstance(raw_current, dict) else {}
     new_block: dict[str, Any] = {}
+    # Top-level (Recipe) keys written from this form; ``reasoning_effort``
+    # is the only one today.
+    top_level: dict[str, Any] = {}
 
     def numeric_override(
         label: str,
@@ -315,6 +341,20 @@ def _render_radiance_override_form(
         elif "extra_config" in current_block or extra_config != dict(settings.extra_config):
             new_block["extra_config"] = extra_config
 
+        # Top-level (Recipe) field written from the radiance form: the
+        # families Gen cares about are radiance models. Goes at the top
+        # level of the entry dict, beside the nested ``radiance`` block.
+        effort_val = st.text_input(
+            "Reasoning effort (comma-separated accepted levels)",
+            value=", ".join(
+                current_overrides.get("reasoning_effort") or cfg.reasoning_effort or []
+            ),
+            key=f"ov-{entry_id}-radiance-effort",
+        )
+        effort_parsed = [part.strip() for part in effort_val.split(",") if part.strip()]
+        if "reasoning_effort" in current_overrides or effort_parsed != (cfg.reasoning_effort or []):
+            top_level["reasoning_effort"] = effort_parsed
+
         cols = st.columns([1, 1])
         with cols[0]:
             if st.button("Save override", key=f"ov-{entry_id}-save"):
@@ -322,6 +362,7 @@ def _render_radiance_override_form(
                 updated.pop("radiance", None)
                 if new_block:
                     updated["radiance"] = new_block
+                updated.update(top_level)
                 svc.save_overrides_for_entry(entry_id, updated)
                 ok = worker.regenerate_service_config(SERVICE_NAME)
                 if ok:
@@ -524,6 +565,18 @@ def _render_override_form(
         )
         if (rbm_val or "").strip():
             new_overrides["reasoning_budget_message"] = rbm_val
+
+        # --- Reasoning Effort (accepted vocabulary, pi export) ---
+        effort_val = st.text_input(
+            "Reasoning effort (comma-separated accepted levels)",
+            value=", ".join(
+                current_overrides.get("reasoning_effort") or cfg.reasoning_effort or []
+            ),
+            key=f"ov-{entry_id}-effort",
+        )
+        effort_parsed = [part.strip() for part in effort_val.split(",") if part.strip()]
+        if "reasoning_effort" in current_overrides or effort_parsed != (cfg.reasoning_effort or []):
+            new_overrides["reasoning_effort"] = effort_parsed
 
         # --- Chat Template File ---
         ctf_val = st.text_input(
