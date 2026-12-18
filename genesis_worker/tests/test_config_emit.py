@@ -299,3 +299,46 @@ def test_llama_server_entry_payload_is_unchanged(tmp_path: Path) -> None:
     assert "checkEndpoint" not in model
     assert "unloadTimeout" not in model
     assert "env" not in model
+
+
+def _emit_one(tmp_path: Path, *, reasoning_effort: list[str] | None) -> str:
+    """Emit one llama-server entry with/without a recorded vocabulary."""
+    catalog = Catalog(
+        root="/tmp/vault",
+        generated_at="2026-01-01T00:00:00+00:00",
+        content_hash="x",
+        entries=[
+            ModelEntry(
+                name="org/test",
+                source="huggingface",
+                pieces=[
+                    ModelPiece(
+                        role="main",
+                        filename="test.gguf",
+                        path=Path("/tmp/vault/test.gguf"),
+                        bytes=1,
+                    )
+                ],
+                total_bytes=1,
+                directory="/tmp/vault/test",
+                notes=[],
+                extra={},
+            )
+        ],
+    )
+    recipe = Recipe(name="default", reasoning_effort=reasoning_effort)
+    entries = build_config(
+        catalog,
+        Recipes(default=recipe, matchable=[]),
+        options=BuildOptions(repo_root=tmp_path),
+    )
+    return yaml.safe_dump(emit_payload(entries, root="/tmp", generated_at="x"))
+
+
+def test_config_yaml_identical_with_and_without_reasoning_effort(tmp_path: Path) -> None:
+    """The reasoning_effort field is pi-export metadata only: the
+    llama-swap config.yaml must be byte-identical whether or not a
+    vocabulary is recorded."""
+    assert _emit_one(tmp_path, reasoning_effort=None) == _emit_one(
+        tmp_path, reasoning_effort=["none", "low", "high", "xhigh"]
+    )

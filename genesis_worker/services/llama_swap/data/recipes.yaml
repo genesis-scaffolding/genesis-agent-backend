@@ -91,6 +91,15 @@
 #   the budget is hit (e.g. "Final answer:"). Only emitted when non-empty.
 #   Models trained with reasoning budget tolerate a short injected phrase.
 #
+# reasoning_effort:          (optional; cascades from default)
+#   The reasoning_effort values the model's chat template accepts, e.g.
+#   [none, minimal, low, high, xhigh]. Engine-agnostic core metadata:
+#   consumed by the pi export only (it becomes pi's thinkingLevelMap);
+#   llama-swap never sees this field. Unset means the exporter's default
+#   vocabulary applies (export_pi_config.DEFAULT_REASONING_VOCABULARY:
+#   off, low, high, xhigh). Recorded by declaration (this file or a
+#   per-model override), never by probing.
+#
 # ============================================================================
 # Reasoning budget
 # ============================================================================
@@ -474,6 +483,21 @@ recipes:
       top_p: 0.95
       top_k: 64
     ctx_min: 40960
+
+  # ---------------------------------------------------------------------
+  # Qwen radiance family — qwen 3.8 27B and qwen 4 35B (and any future
+  # qwen radiance model, e.g. qwen 4 27B). The .rad carries the weights,
+  # tokeniser, chat template and drafter. reasoning_effort records the
+  # template's accepted vocabulary; the pi export turns it into a
+  # thinkingLevelMap. llama-swap never sees this field. "qwen" is a
+  # substring match, so this covers the whole family with no per-model
+  # edit; a more specific recipe would shadow it if one ever needs a
+  # different vocabulary.
+  # ---------------------------------------------------------------------
+  radiance-qwen:
+    match: "qwen"
+    engine: radiance
+    reasoning_effort: [none, minimal, low, high, xhigh]
 
   # ---------------------------------------------------------------------
   # Qwen3.8 27B MXFP4 (AMD Quark AWQ) as a radiance container. The .rad

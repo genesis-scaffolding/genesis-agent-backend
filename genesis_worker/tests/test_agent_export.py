@@ -32,6 +32,7 @@ def _cfg(
     ctx_size: int | None = None,
     mmproj: bool = False,
     chat_template_kwargs: dict | None = None,
+    reasoning_effort: list[str] | None = None,
 ) -> EvaluatedConfig:
     """Build a synthetic EvaluatedConfig for pi-export tests.
 
@@ -66,6 +67,7 @@ def _cfg(
         provenance={},
         cmd="",
         ctx_size=ctx_size,
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -87,7 +89,7 @@ def test_build_provider_returns_providers_dict() -> None:
     assert inner["api"] == "openai-completions"
     assert inner["apiKey"] == "local"
     assert inner["compat"]["supportsDeveloperRole"] is False
-    assert inner["compat"]["supportsReasoningEffort"] is False
+    assert inner["compat"]["supportsReasoningEffort"] is True
     assert inner["compat"]["maxTokensField"] == "max_tokens"
 
 
@@ -260,6 +262,103 @@ def test_model_reasoning_true_with_heretic_guardrail() -> None:
     """An unrelated chat_template_kwargs value doesn't disable reasoning."""
     inner = _provider({"m": _cfg("m", chat_template_kwargs={"preserve_thinking": True})})
     assert inner["models"][0]["reasoning"] is True
+
+
+# ---------------------------------------------------------------------------
+# thinkingLevelMap (reasoning effort export)
+# ---------------------------------------------------------------------------
+
+QWEN_VOCAB = ["none", "minimal", "low", "high", "xhigh"]
+
+
+def _map(entry_id: str = "m", **kw) -> dict | None:
+    inner = _provider({entry_id: _cfg(entry_id, **kw)})
+    return inner["models"][0].get("thinkingLevelMap")
+
+
+def test_thinking_level_map_from_recorded_vocabulary() -> None:
+    assert _map(reasoning_effort=QWEN_VOCAB) == {
+        "off": "none",
+        "minimal": "none",
+        "low": "low",
+        "high": "high",
+        "xhigh": "xhigh",
+        "medium": "high",
+    }
+
+
+def test_thinking_level_map_interpolates_medium_to_high() -> None:
+    """A vocabulary with ``high`` but no ``medium`` maps medium to high."""
+    assert _map(reasoning_effort=["none", "low", "high"]) == {
+        "off": "none",
+        "minimal": "none",
+        "low": "low",
+        "high": "high",
+        "medium": "high",
+    }
+
+
+def test_thinking_level_map_never_emits_raw_medium() -> None:
+    """A raw ``medium`` in the vocabulary is ignored; ``medium`` only
+    ever appears as an interpolation to ``high``."""
+    level_map = _map(reasoning_effort=["none", "medium", "high"]) or {}
+    assert level_map["medium"] == "high"
+
+
+def test_thinking_level_map_never_emits_max() -> None:
+    """``max`` is not mapped even when the vocabulary contains it;
+    pi clamps max->xhigh itself."""
+    assert "max" not in (_map(reasoning_effort=["none", "low", "high", "xhigh", "max"]) or {})
+    assert "max" not in (_map() or {})
+
+
+def test_thinking_level_map_default_vocabulary_when_unrecorded() -> None:
+    """No recorded vocabulary: the exporter default (off, low, high,
+    xhigh) applies, with ``off`` resolving to the template's off-word."""
+    assert _map() == {
+        "off": "off",
+        "minimal": "off",
+        "low": "low",
+        "high": "high",
+        "xhigh": "xhigh",
+        "medium": "high",
+    }
+
+
+def test_thinking_level_map_absent_when_not_reasoning_enable_thinking_false() -> None:
+    assert (
+        "thinkingLevelMap"
+        not in _provider(
+            {
+                "m": _cfg(
+                    "m",
+                    chat_template_kwargs={"enable_thinking": False},
+                    reasoning_effort=QWEN_VOCAB,
+                )
+            }
+        )["models"][0]
+    )
+
+
+def test_thinking_level_map_absent_when_not_reasoning_instruct_id() -> None:
+    assert (
+        "thinkingLevelMap"
+        not in _provider({"qwen-instruct": _cfg("qwen-instruct", reasoning_effort=QWEN_VOCAB)})[
+            "models"
+        ][0]
+    )
+
+
+def test_thinking_level_map_off_word_detection() -> None:
+    assert (_map(reasoning_effort=["off", "low", "high"]) or {})["off"] == "off"
+    assert (_map(reasoning_effort=["minimal", "low", "high"]) or {})["off"] == "minimal"
+    assert (_map(reasoning_effort=["none", "low", "high"]) or {})["off"] == "none"
+
+
+def test_thinking_level_map_absent_without_off_word() -> None:
+    """A vocabulary with no off-word stays inert: pi never sends a
+    value the template might reject."""
+    assert _map(reasoning_effort=["low", "high", "xhigh"]) is None
 
 
 # ---------------------------------------------------------------------------

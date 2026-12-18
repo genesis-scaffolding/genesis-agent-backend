@@ -11,6 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
+import pydantic
 import pytest
 import yaml
 
@@ -66,6 +67,7 @@ def _recipe(
     ctx_size: int | None = None,
     reasoning_budget: int | None = None,
     reasoning_budget_message: str | None = None,
+    reasoning_effort: list[str] | None = None,
     radiance: RadianceRecipe | None = None,
 ) -> Recipe:
     return Recipe(
@@ -82,6 +84,7 @@ def _recipe(
         ctx_size=ctx_size,
         reasoning_budget=reasoning_budget,
         reasoning_budget_message=reasoning_budget_message,
+        reasoning_effort=reasoning_effort,
         radiance=radiance,
     )
 
@@ -142,6 +145,68 @@ def test_evaluate_recipe_override_blocks_default_fallback(options: BuildOptions)
     evaluated = _evaluate(recipe, options, default_recipe=default, overrides={"parallel": 7})
     assert evaluated.parallel == 7
     assert evaluated.provenance["parallel"] == FieldSource.OVERRIDE
+
+
+# ---------------------------------------------------------------------------
+# reasoning_effort — pi-export vocabulary cascade
+# ---------------------------------------------------------------------------
+
+
+def test_reasoning_effort_none_when_unset(options: BuildOptions) -> None:
+    evaluated = _evaluate(_recipe(), options)
+    assert evaluated.reasoning_effort is None
+    assert evaluated.provenance["reasoning_effort"] == FieldSource.COMPUTED
+
+
+def test_reasoning_effort_from_recipe(options: BuildOptions) -> None:
+    vocab = ["none", "low", "high", "xhigh"]
+    evaluated = _evaluate(_recipe(reasoning_effort=vocab), options)
+    assert evaluated.reasoning_effort == vocab
+    assert evaluated.provenance["reasoning_effort"] == FieldSource.RECIPE
+
+
+def test_reasoning_effort_override_wins(options: BuildOptions) -> None:
+    recipe = _recipe(reasoning_effort=["none", "low", "high"])
+    evaluated = _evaluate(recipe, options, overrides={"reasoning_effort": ["low", "high", "xhigh"]})
+    assert evaluated.reasoning_effort == ["low", "high", "xhigh"]
+    assert evaluated.provenance["reasoning_effort"] == FieldSource.OVERRIDE
+
+
+def test_reasoning_effort_falls_back_to_default_recipe(options: BuildOptions) -> None:
+    default = _recipe(reasoning_effort=["none", "low", "high"])
+    evaluated = _evaluate(_recipe(), options, default_recipe=default)
+    assert evaluated.reasoning_effort == ["none", "low", "high"]
+    assert evaluated.provenance["reasoning_effort"] == FieldSource.DEFAULT
+
+
+def test_reasoning_effort_never_reaches_the_cmd(options: BuildOptions) -> None:
+    """The field is pi-export metadata: setting it must not change the
+    rendered llama-server cmd (config.yaml stays byte-identical)."""
+    plain = _evaluate(_recipe(), options)
+    recorded = _evaluate(_recipe(reasoning_effort=["none", "low", "high", "xhigh"]), options)
+    assert recorded.cmd == plain.cmd
+
+
+def test_reasoning_effort_rejects_empty_list() -> None:
+    with pytest.raises(pydantic.ValidationError):
+        _recipe(reasoning_effort=[])
+
+
+def test_reasoning_effort_rejects_duplicates() -> None:
+    with pytest.raises(pydantic.ValidationError):
+        _recipe(reasoning_effort=["low", "low"])
+
+
+def test_reasoning_effort_rejects_uppercase() -> None:
+    with pytest.raises(pydantic.ValidationError):
+        _recipe(reasoning_effort=["Low"])
+
+
+def test_reasoning_effort_accepts_unknown_values() -> None:
+    """The vocabulary is template-driven; values outside pi's ladder are
+    allowed and the exporter maps what it can."""
+    recipe = _recipe(reasoning_effort=["none", "turbo", "max"])
+    assert recipe.reasoning_effort == ["none", "turbo", "max"]
 
 
 # ---------------------------------------------------------------------------
@@ -1314,6 +1379,27 @@ def test_rad_entry_ignores_llama_server_recipe_fields(tmp_path: Path) -> None:
     assert "--parallel" not in evaluated.cmd
     assert "--fit-ctx" not in evaluated.cmd
     assert " -c " not in evaluated.cmd
+
+
+def test_rad_entry_reasoning_effort_cascade(tmp_path: Path) -> None:
+    """The core field resolves override > recipe > None on the radiance
+    path too (no default-recipe layer), with provenance."""
+    vocab = ["none", "low", "high", "xhigh"]
+    unset = _evaluate_rad(tmp_path, _recipe())
+    assert unset.reasoning_effort is None
+    assert unset.provenance["reasoning_effort"] == FieldSource.COMPUTED
+
+    from_recipe = _evaluate_rad(tmp_path, _recipe(reasoning_effort=vocab))
+    assert from_recipe.reasoning_effort == vocab
+    assert from_recipe.provenance["reasoning_effort"] == FieldSource.RECIPE
+
+    from_override = _evaluate_rad(
+        tmp_path,
+        _recipe(reasoning_effort=vocab),
+        overrides={"reasoning_effort": ["low", "high"]},
+    )
+    assert from_override.reasoning_effort == ["low", "high"]
+    assert from_override.provenance["reasoning_effort"] == FieldSource.OVERRIDE
 
 
 def test_rad_entry_ignores_the_llama_server_kv_cache_vocabulary(tmp_path: Path) -> None:

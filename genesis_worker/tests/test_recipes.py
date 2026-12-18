@@ -237,3 +237,25 @@ def test_recipe_ignores_unknown_fields() -> None:
         Recipe.model_validate({"name": "x", "match": "x", "future_field": "ok"})
     except ValidationError:
         pytest.fail("model_validate should accept unknown fields, not raise")
+
+
+def test_bundled_radiance_qwen_recipe_records_the_vocabulary() -> None:
+    """The family-level radiance recipe records the template's accepted
+    vocabulary; match "qwen" covers qwen 3.8 27B and qwen 4 35B."""
+    from genesis_worker.services.llama_swap.engines import Engine
+
+    recipes = Recipes.load(BUNDLED_RECIPES_PATH)
+    recipe = next(r for r in recipes.matchable if r.name == "radiance-qwen")
+    assert recipe.engine == Engine.RADIANCE
+    assert recipe.match == "qwen"
+    assert recipe.reasoning_effort == ["none", "minimal", "low", "high", "xhigh"]
+
+    resolved = recipes.resolve("StillDeadcode/Qwen4-35B-A3B.rad", engine=Engine.RADIANCE)
+    assert resolved.winner_recipe is recipe
+    assert (resolved.winner_recipe.reasoning_effort if resolved.winner_recipe else None) == [
+        "none",
+        "minimal",
+        "low",
+        "high",
+        "xhigh",
+    ]

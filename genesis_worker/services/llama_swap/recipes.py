@@ -135,11 +135,27 @@ class Recipe(BaseModel):
     ctx_size: int | None = None
     reasoning_budget: int | None = None
     reasoning_budget_message: str | None = None
+    # Accepted reasoning_effort values of the model's chat template (e.g.
+    # [none, minimal, low, high, xhigh]). Engine-agnostic core metadata:
+    # consumed by the pi export (thinkingLevelMap) only; llama-swap never
+    # sees it. Unset means the exporter default applies.
+    reasoning_effort: list[str] | None = Field(default=None, min_length=1)
     # Pin a compute device for this model. ``None`` inherits from the
     # service-level ``default_device`` (or the smart auto-pick).
     # ADR-039.
     device: ComputeDevice | None = None
     radiance: RadianceRecipe | None = None
+
+    @model_validator(mode="after")
+    def _check_reasoning_effort(self) -> Recipe:
+        if self.reasoning_effort is None:
+            return self
+        if any(v != str(v).lower() for v in self.reasoning_effort):
+            raise ValueError("reasoning_effort values must be lowercase")
+        lowered = [str(v).lower() for v in self.reasoning_effort]
+        if len(set(lowered)) != len(lowered):
+            raise ValueError("reasoning_effort must not contain duplicates")
+        return self
 
 
 class Recipes(BaseModel):
