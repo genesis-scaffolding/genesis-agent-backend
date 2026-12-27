@@ -18,7 +18,12 @@ import yaml
 from genesis_worker.contracts.catalog import Catalog, ModelEntry, ModelPiece
 from genesis_worker.contracts.classify import classify
 from genesis_worker.contracts.host import GpuDevice
-from genesis_worker.services.llama_swap.engines import Engine
+from genesis_worker.services.llama_swap.engines.base import ModelKind
+from genesis_worker.services.llama_swap.engines.radiance import (
+    CONTAINER_CONFIG_PATH,
+    KvCacheDtype,
+    RadianceSettings,
+)
 from genesis_worker.services.llama_swap.generate_config import (
     DEFAULT_HARDCODED_FLAGS,
     BuildOptions,
@@ -34,11 +39,6 @@ from genesis_worker.services.llama_swap.generate_config import (
     walk_models,
 )
 from genesis_worker.services.llama_swap.overrides import OverridesStore
-from genesis_worker.services.llama_swap.radiance import (
-    CONTAINER_CONFIG_PATH,
-    KvCacheDtype,
-    RadianceSettings,
-)
 from genesis_worker.services.llama_swap.recipes import (
     BUNDLED_RECIPES_PATH,
     RadianceRecipe,
@@ -1155,7 +1155,7 @@ def test_llama_server_mxfp4_model_keeps_bundled_qwen38_recipes(tmp_path: Path) -
         "qwen-3.8-27b-agent-long",
         "qwen-3.8-27b-agent-xhigh",
     }
-    assert all(match.recipe.engine == Engine.LLAMA_SERVER for match in matches)
+    assert all(match.recipe.engine == "llama_server" for match in matches)
 
 
 def test_radiance_mxfp4_model_resolves_to_radiance_recipe(tmp_path: Path) -> None:
@@ -1192,7 +1192,7 @@ def test_radiance_mxfp4_model_resolves_to_no_llama_server_recipe(tmp_path: Path)
     )
 
     assert matches
-    assert all(match.recipe.engine == Engine.RADIANCE for match in matches)
+    assert all(match.recipe.engine == "radiance" for match in matches)
     assert not any(match.recipe.name.startswith("qwen-3.8-27b-") for match in matches)
 
 
@@ -1265,7 +1265,7 @@ def test_rad_display_name_strips_the_rad_extension() -> None:
 
 def test_rad_entry_evaluates_to_the_radiance_engine(tmp_path: Path) -> None:
     evaluated = _evaluate_rad(tmp_path, _recipe())
-    assert evaluated.engine == Engine.RADIANCE
+    assert evaluated.model_kind == ModelKind.RAD
     assert evaluated.cmd.startswith("docker run --init --rm")
     assert evaluated.cmd.endswith(f"--config {CONTAINER_CONFIG_PATH}")
 
@@ -1452,7 +1452,7 @@ def test_llama_server_entry_is_unchanged_by_the_engine_branch(tmp_path: Path) ->
         name="Test",
         options=BuildOptions(repo_root=tmp_path),
     )
-    assert evaluated.engine == Engine.LLAMA_SERVER
+    assert evaluated.model_kind == ModelKind.GGUF
     assert evaluated.cmd.startswith(
         str((tmp_path / "vendor/llama.cpp/build/bin/llama-server").resolve())
     )

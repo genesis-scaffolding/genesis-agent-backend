@@ -9,9 +9,8 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from genesis_worker.services.llama_swap.engines import Engine, engine_for_file
-from genesis_worker.services.llama_swap.options import RadianceOptions
-from genesis_worker.services.llama_swap.radiance import (
+from genesis_worker.services.llama_swap.engines.base import ModelKind, model_kind_for_file
+from genesis_worker.services.llama_swap.engines.radiance import (
     CONTAINER_CONFIG_PATH,
     KvCacheDtype,
     RadianceSettings,
@@ -20,6 +19,7 @@ from genesis_worker.services.llama_swap.radiance import (
     render_radiance_config,
     resolve_group_gids,
 )
+from genesis_worker.services.llama_swap.options import RadianceOptions
 from genesis_worker.services.llama_swap.recipes import RadianceRecipe
 
 CONFIG_DIR = Path("/var/lib/genesis/llama-swap/radiance")
@@ -71,17 +71,17 @@ def test_tp_and_max_num_seqs_reject_zero() -> None:
         RadianceOptions(max_num_seqs=0)
 
 
-def test_engine_for_file_detects_rad() -> None:
-    assert engine_for_file(Path("model.rad")) == Engine.RADIANCE
-    assert engine_for_file(Path("MODEL.RAD")) == Engine.RADIANCE
+def test_model_kind_for_file_detects_rad() -> None:
+    assert model_kind_for_file(Path("model.rad")) == ModelKind.RAD
+    assert model_kind_for_file(Path("MODEL.RAD")) == ModelKind.RAD
 
 
-def test_engine_for_file_defaults_to_llama_server() -> None:
-    assert engine_for_file(Path("model.gguf")) == Engine.LLAMA_SERVER
+def test_model_kind_for_file_defaults_to_gguf() -> None:
+    assert model_kind_for_file(Path("model.gguf")) == ModelKind.GGUF
 
 
-def test_engine_for_file_handles_none() -> None:
-    assert engine_for_file(None) == Engine.LLAMA_SERVER
+def test_model_kind_for_file_handles_none() -> None:
+    assert model_kind_for_file(None) == ModelKind.GGUF
 
 
 def test_resolve_group_gids_returns_numbers_for_known_groups(

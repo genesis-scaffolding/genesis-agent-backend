@@ -1,4 +1,8 @@
-"""Radiance engine settings, config file rendering and container command rendering."""
+"""The radiance engine: its settings, its config file and its command.
+
+Also the engine module: radiance serves ``.rad`` models from a
+container, so it has no host-binary deployment.
+"""
 
 from __future__ import annotations
 
@@ -11,6 +15,17 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+
+from ....contracts import ServiceInstall
+from ....utils.installables import InstallableRecord
+from .base import (
+    AgentModelInfo,
+    EngineCommand,
+    EngineIdentity,
+    EngineModule,
+    EngineRenderRequest,
+)
+from .knobs import EngineKnob, EngineKnobSpec
 
 RADIANCE_INSTALLABLE_NAME = "radiance"
 
@@ -186,11 +201,126 @@ def render_radiance_cmd(
     return "\n".join(sections)
 
 
+class RadianceEngine(EngineModule):
+    """The radiance engine: ``.rad`` models served from the container."""
+
+    engine_type = "radiance"
+    model_kinds = ("rad",)
+    # Radiance has no host-binary deployment.
+    acquisition_kinds = ("docker_image",)
+
+    def resolve_identity(
+        self,
+        record: InstallableRecord,
+        installable: ServiceInstall | None,
+    ) -> EngineIdentity | None:
+        """The image radiance runs, or None: it has no binary form."""
+        if record.kind != "docker_image":
+            return None
+        return super().resolve_identity(record, installable)
+
+    def knob_spec(self) -> EngineKnobSpec:
+        return EngineKnobSpec(
+            knobs=(
+                EngineKnob(
+                    name="tp",
+                    label="Tensor parallel",
+                    kind="int",
+                    minimum=1,
+                    help="How many GPUs the model is split across.",
+                ),
+                EngineKnob(
+                    name="max_model_len",
+                    label="Max model length",
+                    kind="int",
+                    minimum=0,
+                    help="The context window radiance serves the model with.",
+                ),
+                EngineKnob(
+                    name="max_num_seqs",
+                    label="Max sequences",
+                    kind="int",
+                    minimum=1,
+                    help="How many sequences radiance serves at once.",
+                ),
+                EngineKnob(
+                    name="kv_cache_dtype",
+                    label="KV cache dtype",
+                    kind="select",
+                    vocabulary=tuple(member.value for member in KvCacheDtype),
+                    hints={member.value: member.hint for member in KvCacheDtype},
+                    help="The KV cache dtype radiance serves.",
+                ),
+                EngineKnob(
+                    name="gpu_headroom_mib",
+                    label="GPU headroom (MiB)",
+                    kind="int",
+                    minimum=0,
+                    help="The VRAM radiance keeps free for other work.",
+                ),
+                EngineKnob(
+                    name="ttl_s",
+                    label="Idle TTL (s)",
+                    kind="int",
+                    minimum=0,
+                    help="How long an idle model is kept before it is unloaded.",
+                ),
+                EngineKnob(
+                    name="unload_timeout_s",
+                    label="Unload timeout (s)",
+                    kind="int",
+                    minimum=0,
+                    help="How long an unload may take before it is forced.",
+                ),
+                EngineKnob(
+                    name="stop_grace_s",
+                    label="Stop grace (s)",
+                    kind="int",
+                    minimum=0,
+                    help="How long the container gets to shut down cleanly.",
+                ),
+                EngineKnob(
+                    name="check_endpoint",
+                    label="Health endpoint",
+                    kind="str",
+                    help="The endpoint llama-swap probes to call the model ready.",
+                ),
+                EngineKnob(
+                    name="extra_docker_args",
+                    label="Extra docker args",
+                    kind="list",
+                    help="Docker arguments added to the container run.",
+                ),
+                EngineKnob(
+                    name="extra_config",
+                    label="Extra config",
+                    kind="mapping",
+                    help="Radiance settings this plugin does not model, as YAML keys.",
+                ),
+            )
+        )
+
+    def render(self, request: EngineRenderRequest) -> EngineCommand:
+        raise NotImplementedError("radiance rendering lands with the generator delegation")
+
+    def agent_export(self, request: EngineRenderRequest) -> AgentModelInfo:
+        max_model_len = request.knobs.get("max_model_len")
+        return AgentModelInfo(
+            context_window=int(max_model_len) if isinstance(max_model_len, int) else None,
+            has_vision=False,
+        )
+
+
+ENGINE_MODULE = RadianceEngine()
+
+
 __all__ = [
     "CONTAINER_CONFIG_PATH",
+    "ENGINE_MODULE",
     "KV_CACHE_DTYPE_HINTS",
     "RADIANCE_INSTALLABLE_NAME",
     "KvCacheDtype",
+    "RadianceEngine",
     "RadianceSettings",
     "config_path_for",
     "container_model_path",

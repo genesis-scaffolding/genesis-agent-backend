@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 from ...contracts.host import ComputeDevice
 from ...utils.installables import InstallableRecord
-from .radiance import KvCacheDtype
+from .engines.radiance import KvCacheDtype
 
 
 class RadianceOptions(BaseModel):

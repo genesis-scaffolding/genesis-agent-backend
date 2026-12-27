@@ -15,12 +15,12 @@ import streamlit as st
 import yaml
 
 from genesis_worker.contracts.host import ComputeDevice, CpuDevice, GpuDevice
-from genesis_worker.services.llama_swap.engines import Engine
-from genesis_worker.services.llama_swap.generate_config import EvaluatedConfig, FieldSource
-from genesis_worker.services.llama_swap.radiance import (
+from genesis_worker.services.llama_swap.engines.base import ModelKind
+from genesis_worker.services.llama_swap.engines.radiance import (
     KvCacheDtype,
     container_model_path,
 )
+from genesis_worker.services.llama_swap.generate_config import EvaluatedConfig, FieldSource
 
 SERVICE_NAME = "llama_swap"
 
@@ -108,7 +108,7 @@ def _effort_rows(cfg: EvaluatedConfig) -> list[tuple[str, str, str]]:
 
 
 def _render_effective(cfg: EvaluatedConfig) -> None:
-    if cfg.engine == Engine.RADIANCE:
+    if cfg.model_kind == ModelKind.RAD:
         _render_radiance_effective(cfg)
         return
 
@@ -385,7 +385,7 @@ def _render_radiance_override_form(
 def _render_override_form(
     svc: Any, entry_id: str, cfg: EvaluatedConfig, current_overrides: dict
 ) -> None:
-    if cfg.engine == Engine.RADIANCE:
+    if cfg.model_kind == ModelKind.RAD:
         _render_radiance_override_form(svc, entry_id, cfg, current_overrides)
         return
 
@@ -728,7 +728,7 @@ if last_gen is None or last_gen != catalog.generated_at:
 with st.container(border=True):
     st.subheader("Models")
     for entry_id, cfg in configs.items():
-        if cfg.engine == Engine.RADIANCE:
+        if cfg.model_kind == ModelKind.RAD:
             target = "radiance (container)"
         else:
             target = Path(cfg.binary).name or "(no binary)"
@@ -742,7 +742,7 @@ with st.container(border=True):
 
             st.markdown("**Files** _(auto-detected)_")
             if cfg.files.main:
-                if cfg.engine == Engine.RADIANCE:
+                if cfg.model_kind == ModelKind.RAD:
                     st.markdown(f"- host model:      `{cfg.files.main}`")
                     st.markdown(f"- container model: `{container_model_path(cfg.files.filename)}`")
                 else:

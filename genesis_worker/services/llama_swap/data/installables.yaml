@@ -10,6 +10,7 @@ installables:
   - kind: github_release
     name: llama-server-cuda
     label: llama-server (CUDA, genesis-scaffolding)
+    engine: llama-server
     variant: cuda
     backend: cuda
     repo: genesis-scaffolding/llama.cpp-cuda
@@ -18,6 +19,7 @@ installables:
   - kind: github_release
     name: llama-server-cpu
     label: llama-server (CPU, upstream)
+    engine: llama-server
     variant: cpu
     backend: cpu
     repo: ggml-org/llama.cpp
@@ -26,6 +28,7 @@ installables:
   - kind: github_release
     name: llama-server-vulkan
     label: llama-server (Vulkan, upstream)
+    engine: llama-server
     variant: vulkan
     backend: vulkan
     repo: ggml-org/llama.cpp
@@ -34,5 +37,6 @@ installables:
   - kind: docker_image
     name: radiance
     label: Radiance engine (container)
+    engine: radiance
     image: stilldeadcode/radiance
     default_tag: latest

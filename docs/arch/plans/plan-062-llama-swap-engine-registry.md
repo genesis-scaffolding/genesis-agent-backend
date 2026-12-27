@@ -658,6 +658,33 @@ The Status page's engine section, the Binaries page's engine-type field, the rec
 
 **Phase 7 — the toolkit prerequisite** (separate repo, separate PR) **and the docs.**
 
+### 8.1 Phase-2 handoff (what phases 3 and 4 inherit)
+
+Phase 2 landed the engine package; the notes below are the deltas from
+the file list in §7.1 that the later phases build on.
+
+* **`engines/knobs.py` exists already**, holding `EngineKnob` and
+  `EngineKnobSpec` as data. Phase 4 adds the validation and the layer
+  resolver to that file, not a new one.
+* **`DetectedFileSet` lives in `engines/base.py`** (the render request
+  carries it), re-exported from `generate_config.py`. Phase 3 moves the
+  evaluation into the modules with it.
+* **`ModelKind` replaced the `Engine` enum.** `DetectedFileSet.engine`
+  is now `model_kind`, `EvaluatedConfig.engine` is now `model_kind`,
+  and `Recipes.resolve(engine=...)` is now `resolve(model_kind=...)`.
+* **`Recipe.engine` is a plain string** — the tag still names the model
+  kind, in the vocabulary the bundled recipes use (`llama_server` /
+  `radiance`); `recipes._RECIPE_ENGINE_TAGS` maps a kind to its tag.
+  Phase 4 replaces the tag with the engine type and drops the map.
+* **`engine_types.py` is gone.** The registry is the source of truth for
+  the engine types and their acquisition kinds
+  (`engines.engine_acquisition_kinds()`); the record store validates
+  against it.
+* **The service-level engine choice is per model kind**, not global
+  (the plan-gate revision): the cascade takes
+  `service_keys: Mapping[str, str]` and the option slice maps a model
+  kind to the wanted selection key. Phases 3 and 4 carry that shape.
+
 ---
 
 ## 9. QA plan

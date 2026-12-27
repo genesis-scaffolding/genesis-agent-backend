@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from genesis_worker.services.llama_swap.engine_types import ENGINE_TYPES
+from genesis_worker.services.llama_swap.engines import engine_acquisition_kinds
 from genesis_worker.services.llama_swap.installables import (
     candidate_assets,
     ensure_unique_installable_name,
@@ -66,7 +66,7 @@ def _store(
     return RecordStore(
         load_seed_records() if seeds is None else seeds,
         dirs=InstallDirs(tmp_path / "data", tmp_path / "cache", tmp_path / "state"),
-        engine_types=ENGINE_TYPES,
+        engine_types=engine_acquisition_kinds(),
     )
 
 

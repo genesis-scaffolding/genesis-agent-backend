@@ -7,6 +7,7 @@ optional user overlay beside the generated config. Each recipe carries its
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,18 +16,18 @@ import yaml
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from ...contracts.host import ComputeDevice
-from .engines import Engine
-from .radiance import KvCacheDtype
+from .engines.base import ModelKind
+from .engines.radiance import KvCacheDtype
 
 BUNDLED_RECIPES_PATH = Path(__file__).parent / "data" / "recipes.yaml"
 
-
-def _represent_engine(dumper, data):
-    return dumper.represent_str(data.value)
-
-
-# Recipe.model_dump() keeps Engine instances, which SafeDumper cannot represent.
-yaml.add_representer(Engine, _represent_engine, Dumper=yaml.SafeDumper)
+# The recipe's engine tag, in the vocabulary the bundled recipes use.
+# The engine-type migration replaces the tag with the engine type; until
+# then the tag names the model kind the recipe applies to.
+_RECIPE_ENGINE_TAGS: Mapping[ModelKind, str] = {
+    ModelKind.GGUF: "llama_server",
+    ModelKind.RAD: "radiance",
+}
 
 
 class RadianceRecipe(BaseModel):
@@ -121,7 +122,9 @@ class Recipe(BaseModel):
     name: str
     source: str = "bundled"  # "bundled" | "override" — set at load/merge time
     match: str | None = None
-    engine: Engine | None = None
+    # The engine tag: the model kind this recipe applies to. It becomes
+    # the engine type when the recipe payload migrates.
+    engine: str | None = None
     binary: str | None = None
     sampling: dict[str, Any] = Field(default_factory=dict)
     chat_template_file: str | None = None
@@ -187,20 +190,21 @@ class Recipes(BaseModel):
                 matchable.append(r)
         return cls(default=default, matchable=matchable)
 
-    def resolve(self, model_name: str, *, engine: Engine | None = None) -> ResolvedRecipes:
+    def resolve(self, model_name: str, *, model_kind: ModelKind | None = None) -> ResolvedRecipes:
         """Return which recipes match this model and which keyword won.
 
-        When ``engine`` is supplied, recipes tagged for another engine are
-        excluded before the longest-match rule. Untagged recipes apply to
-        every engine. Omitting ``engine`` preserves the historical behaviour
-        of considering every recipe.
+        When ``model_kind`` is supplied, recipes tagged for another kind
+        are excluded before the longest-match rule. Untagged recipes apply
+        to every kind. Omitting ``model_kind`` preserves the historical
+        behaviour of considering every recipe.
         """
         base = model_name.split("/", 1)[-1] if "/" in model_name else model_name
         norm_model = _normalize(base)
+        tag = _RECIPE_ENGINE_TAGS.get(model_kind) if model_kind is not None else None
 
         matched: list[tuple[Recipe, str]] = []
         for recipe in self.matchable:
-            if engine is not None and recipe.engine is not None and recipe.engine != engine:
+            if tag is not None and recipe.engine is not None and recipe.engine != tag:
                 continue
             kw_field = (recipe.match or "").strip()
             if not kw_field:
@@ -211,9 +215,7 @@ class Recipes(BaseModel):
 
         if not matched:
             if self.default is None or (
-                engine is not None
-                and self.default.engine is not None
-                and self.default.engine != engine
+                tag is not None and self.default.engine is not None and self.default.engine != tag
             ):
                 return ResolvedRecipes(matched=[], winner_keyword="", winner_recipe=None)
             return ResolvedRecipes(

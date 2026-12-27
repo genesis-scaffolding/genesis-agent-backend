@@ -31,7 +31,13 @@ from ...utils.installables import (
     ReleaseCandidate,
 )
 from . import lifecycle
-from .engine_types import ENGINE_TYPES
+from .engines import (
+    UnknownEngineType,
+    engine_acquisition_kinds,
+    engine_module,
+)
+from .engines.base import EngineOption
+from .engines.radiance import RADIANCE_INSTALLABLE_NAME, RadianceSettings, resolve_group_gids
 from .export_pi_config import build_provider_from_configs, write_models_json
 from .generate_config import (
     BuildOptions,
@@ -49,7 +55,6 @@ from .installables import (
 )
 from .options import LlamaSwapOptions
 from .overrides import OverridesStore
-from .radiance import RADIANCE_INSTALLABLE_NAME, RadianceSettings, resolve_group_gids
 from .recipes import BUNDLED_RECIPES_PATH, Recipe, Recipes, RecipesOverlayStore, RecipesStore
 from .record_store import RecordStore
 
@@ -94,7 +99,7 @@ class LlamaSwapService(InferenceService):
                 state_dir=ctx.state_dir,
             ),
             secrets=ctx.secrets,
-            engine_types=ENGINE_TYPES,
+            engine_types=engine_acquisition_kinds(),
         )
         self._store.load_user(list(opts.installables))
         if self._store.error is not None:
@@ -144,6 +149,36 @@ class LlamaSwapService(InferenceService):
     def user_installable_records(self) -> list[InstallableRecord]:
         """The user-owned records persisted in the service sidecar."""
         return self._store.user_records
+
+    def engine_options(self) -> tuple[EngineOption, ...]:
+        """The engine-option family: one option per enabled engine record.
+
+        Each option carries the engine type, the selection key, the
+        accelerator affinity and the identity of the artefact it runs.
+        A record whose engine type is unknown is skipped: the record
+        store already reports it.
+        """
+        options: list[EngineOption] = []
+        for order, record in enumerate(self._store.records):
+            if record.engine is None or not record.enabled:
+                continue
+            try:
+                module = engine_module(record.engine)
+            except UnknownEngineType:
+                continue
+            installable = self._store.installables.get(record.name)
+            options.append(
+                EngineOption(
+                    name=record.name,
+                    engine_type=record.engine,
+                    key=record.variant,
+                    backend=record.backend,
+                    model_kinds=module.model_kinds,
+                    identity=module.resolve_identity(record, installable),
+                    order=order,
+                )
+            )
+        return tuple(options)
 
     def radiance_image_ref(self) -> str | None:
         """The image ref the radiance command runs.
@@ -462,6 +497,7 @@ class LlamaSwapService(InferenceService):
             default_binary=self._default_llama_server_binary(),
             default_binary_rel=self._options.default_binary_rel,
             binary_variant=resolved_variant,
+            engine_options=self.engine_options(),
             service_default_device=self.effective_default_device,
             hardcoded_flags=(
                 tuple(self._options.hardcoded_flags)

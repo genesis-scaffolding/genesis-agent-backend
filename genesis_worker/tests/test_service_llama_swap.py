@@ -14,12 +14,11 @@ import yaml
 from genesis_worker import GenesisWorker
 from genesis_worker.contracts.host import Hardware, HostInfo
 from genesis_worker.services.llama_swap import LlamaSwapService
-from genesis_worker.services.llama_swap.engines import Engine
+from genesis_worker.services.llama_swap.engines.radiance import KvCacheDtype
 from genesis_worker.services.llama_swap.generate_config import (
     is_config_stale,
     read_generated_at,
 )
-from genesis_worker.services.llama_swap.radiance import KvCacheDtype
 from genesis_worker.services.llama_swap.recipes import BUNDLED_RECIPES_PATH
 from genesis_worker.settings import PathsSettings, Settings
 from genesis_worker.tests._factories import service_ctx
@@ -128,12 +127,12 @@ def test_save_recipe_override_with_engine_tag_round_trips(tmp_path: Path) -> Non
     svc = LlamaSwapService(service_ctx(tmp_path))
     name = "radiance-qwen3-8-27b-mxfp4"
 
-    svc.save_recipe_override(name, {"engine": Engine.RADIANCE})
+    svc.save_recipe_override(name, {"engine": "radiance"})
 
     raw = yaml.safe_load(svc.recipe_overlay_path.read_text())
     assert raw["recipes"][name]["engine"] == "radiance"
     saved = svc.list_recipe_overrides()[name]
-    assert saved.engine == Engine.RADIANCE
+    assert saved.engine == "radiance"
 
 
 # ---------------------------------------------------------------------------

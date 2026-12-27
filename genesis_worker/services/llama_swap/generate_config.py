@@ -27,8 +27,8 @@ import yaml
 from pydantic import ValidationError
 
 from ...contracts import Catalog, ComputeDevice, ModelEntry
-from .engines import Engine, engine_for_file
-from .radiance import (
+from .engines.base import DetectedFileSet, EngineOption, ModelKind, model_kind_for_file
+from .engines.radiance import (
     KvCacheDtype,
     RadianceSettings,
     config_path_for,
@@ -116,6 +116,10 @@ class BuildOptions:
     default_binary_rel: str = DEFAULT_BINARY_REL
     default_binary: str | None = None
     binary_variant: str | None = None
+    # The engine-option family the service resolved. The generator
+    # renders through the legacy path for now; the delegation that
+    # consumes these options is the next phase.
+    engine_options: tuple[EngineOption, ...] = ()
     # Service-level default device. ``None`` means "no service default";
     # ``effective_default_device()`` (the persisted value or the smart
     # auto-pick) is what flows here. The per-model cascade falls back
@@ -141,28 +145,6 @@ def _env_for(binary_variant: str | None, device: ComputeDevice | None) -> tuple[
         return ()
     entry = device.env_entry(binary_variant)
     return (entry,) if entry is not None else ()
-
-
-@dataclass(frozen=True)
-class DetectedFileSet:
-    """Auto-detected file paths for one model-weight piece.
-
-    ``main`` and ``piece_bytes`` are per-piece; ``mmproj``, ``draft``,
-    and ``is_mtp`` are shared across all pieces in the same entry.
-
-    ``filename`` is the symlink name from the catalog (e.g.
-    ``LFM2.5-VL-3B-UD-Q8_K_XL.gguf``), distinct from ``main``
-    which is the resolved blob path. Use ``filename`` for entry
-    naming and engine detection; use ``main`` for the engine cmd.
-    """
-
-    main: Path | None
-    filename: str
-    mmproj: Path | None
-    draft: Path | None
-    is_mtp: bool
-    weight_bytes: int
-    engine: Engine = Engine.LLAMA_SERVER
 
 
 class FieldSource(StrEnum):
@@ -212,7 +194,7 @@ class EvaluatedConfig:
     # (ADR-039 §4).
     env: tuple[str, ...] = ()
     hardcoded_flags: tuple[str, ...] = DEFAULT_HARDCODED_FLAGS
-    engine: Engine = Engine.LLAMA_SERVER
+    model_kind: ModelKind = ModelKind.GGUF
     radiance: RadianceSettings | None = None
     # The radiance file this entry's command mounts: its host path and its
     # content. The file carries the tuning knobs, so it lives beside the
@@ -314,7 +296,7 @@ def detect_file_sets(entry: ModelEntry) -> list[DetectedFileSet]:
             draft=base.draft,
             is_mtp=base.is_mtp,
             weight_bytes=p.bytes,
-            engine=engine_for_file(Path(p.filename)),
+            model_kind=model_kind_for_file(Path(p.filename)),
         )
         for p in mains
     ]
@@ -421,9 +403,9 @@ def walk_models(
                 continue
 
             for file_set in detect_file_sets(entry):
-                if file_set.engine == Engine.RADIANCE and options.radiance is None:
+                if file_set.model_kind == ModelKind.RAD and options.radiance is None:
                     continue
-                resolved = recipes.resolve(entry.name, engine=file_set.engine)
+                resolved = recipes.resolve(entry.name, model_kind=file_set.model_kind)
                 if not resolved.matched:
                     continue
                 multi = len(resolved.matched) > 1
@@ -506,7 +488,7 @@ def evaluate_recipe(
     """
     ovr = overrides or {}
 
-    if files.engine == Engine.RADIANCE:
+    if files.model_kind == ModelKind.RAD:
         return _evaluate_radiance_recipe(
             recipe,
             files,
@@ -808,7 +790,7 @@ def _evaluate_radiance_recipe(
         device=None,
         env=(),
         hardcoded_flags=(),
-        engine=Engine.RADIANCE,
+        model_kind=ModelKind.RAD,
         radiance=settings,
         radiance_config_path=config_path,
         radiance_config=config_text,
@@ -817,7 +799,7 @@ def _evaluate_radiance_recipe(
 
 def cmd_from_evaluated(evaluated: EvaluatedConfig) -> str:
     """Format the cmd string from an EvaluatedConfig (convenience wrapper)."""
-    if evaluated.engine == Engine.RADIANCE:
+    if evaluated.model_kind == ModelKind.RAD:
         return evaluated.cmd
     return cmd_from_evaluated_dict(
         binary=evaluated.binary,
@@ -1061,7 +1043,7 @@ def build_entry(
         options=options,
         overrides=overrides,
     )
-    if evaluated.engine == Engine.RADIANCE:
+    if evaluated.model_kind == ModelKind.RAD:
         settings = evaluated.radiance
         if settings is None:
             raise RuntimeError("radiance engine is not available")

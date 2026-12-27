@@ -12,6 +12,7 @@ from pathlib import Path
 import yaml
 
 from genesis_worker.contracts.catalog import Catalog, ModelEntry, ModelPiece
+from genesis_worker.services.llama_swap.engines.radiance import RadianceSettings
 from genesis_worker.services.llama_swap.generate_config import (
     BuildOptions,
     build_config,
@@ -20,7 +21,6 @@ from genesis_worker.services.llama_swap.generate_config import (
     short_source_label,
     write_config,
 )
-from genesis_worker.services.llama_swap.radiance import RadianceSettings
 from genesis_worker.services.llama_swap.recipes import Recipe, Recipes
 
 
