@@ -346,28 +346,6 @@ def test_linux_amd64_pattern_ignores_other_platforms() -> None:
         assert match_asset({"name": name}, pattern) is False, name
 
 
-def test_llama_cpp_cuda_pattern_matches_actual_upstream() -> None:
-    """genesis-scaffolding publishes ``llama.cpp-b<build>-cuda-<ver>-amd64.tar.gz``."""
-    pattern = _seed_patterns()["llama-server-cuda"]
-    assert match_asset({"name": "llama.cpp-b10375-cuda-12.8-amd64.tar.gz"}, pattern) is True
-
-
-def test_llama_cpp_cuda_pattern_matches_semver_naming() -> None:
-    """The CUDA seed also accepts the fork's semver naming."""
-    pattern = _seed_patterns()["llama-server-cuda"]
-    assert match_asset({"name": "llama.cpp-v0.3.0-cuda-12.8-amd64.tar.gz"}, pattern) is True
-
-
-def test_llama_cpp_cuda_pattern_rejects_other_platforms() -> None:
-    pattern = _seed_patterns()["llama-server-cuda"]
-    for name in (
-        "llama.cpp-b10375-cuda-12.8-arm64.tar.gz",
-        "llama.cpp-b10375-cuda-12.8.tar.gz",
-        "llama.cpp-cuda-12.8-amd64.tar.gz",
-    ):
-        assert match_asset({"name": name}, pattern) is False, name
-
-
 def test_find_asset_by_suffix_resolves_checksums() -> None:
     """The checksums asset is selected by suffix to wire ``checksums_url``."""
     release_assets = [

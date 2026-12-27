@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from genesis_worker.contracts.host import GpuDevice
+from genesis_worker.contracts.host import ComputeDevice, GpuDevice, Hardware
 from genesis_worker.services.llama_swap.engines.base import (
     Deployment,
     DetectedFileSet,
@@ -124,15 +124,6 @@ def test_the_module_renders_the_binary_deployment() -> None:
     assert command.sidecars == ()
 
 
-def test_the_container_deployment_is_not_implemented_yet() -> None:
-    """The image switch lands with the container records (phase 5)."""
-    request = _request(
-        identity=EngineIdentity(deployment=Deployment.CONTAINER, ref="ghcr.io/llama.cpp:server")
-    )
-    with pytest.raises(NotImplementedError):
-        LlamaServerEngine().render(request)
-
-
 def test_the_device_env_comes_from_the_option_backend() -> None:
     device = GpuDevice(vendor="nvidia", index=1, label="RTX 2060")
     command = LlamaServerEngine().render(_request(device=device))
@@ -145,3 +136,232 @@ def test_the_env_helper_is_silent_without_a_device_or_a_backend() -> None:
     assert env_for("cuda", None) == ()
     assert env_for(None, device) == ()
     assert env_for("cpu", device) == ()
+
+
+# ---------------------------------------------------------------------------
+# The container deployment
+# ---------------------------------------------------------------------------
+
+IMAGE_REF = "ghcr.io/ggml-org/llama.cpp:server-cuda"
+
+
+def _container_option(backend: str = "cuda") -> EngineOption:
+    return EngineOption(
+        name=f"llama-server-{backend}",
+        engine_type="llama-server",
+        key=backend,
+        backend=backend,
+        model_kinds=("gguf",),
+        identity=EngineIdentity(deployment=Deployment.CONTAINER, ref=IMAGE_REF),
+    )
+
+
+def _container_request(
+    *,
+    backend: str = "cuda",
+    hardware: Hardware | None = None,
+    files: DetectedFileSet | None = None,
+    knobs: dict | None = None,
+    device: ComputeDevice | None = None,
+    extra: dict | None = None,
+) -> EngineRenderRequest:
+    values: dict[str, object] = {
+        "option": _container_option(backend),
+        "identity": EngineIdentity(deployment=Deployment.CONTAINER, ref=IMAGE_REF),
+        "knobs": knobs if knobs is not None else {},
+        "files": files if files is not None else _files(),
+        "device": device,
+        "model_kind": ModelKind.GGUF,
+        "extra": {"hardware": hardware} if extra is None else extra,
+    }
+    return EngineRenderRequest(**values)  # type: ignore[arg-type]
+
+
+def test_the_binary_rendering_is_byte_identical() -> None:
+    """The host-binary deployment did not move: the golden comparison."""
+    cmd = render_llama_server_cmd(
+        binary="/opt/llama-server",
+        files=_files(
+            main=Path("/models/model.gguf"),
+            mmproj=Path("/models/mmproj.gguf"),
+            draft=Path("/models/draft.gguf"),
+            is_mtp=True,
+        ),
+        knobs={
+            "kv_cache": "q8_0",
+            "ctx_min": 131072,
+            "ctx_size": 8192,
+            "parallel": 1,
+            "mmproj_offload": True,
+            "spec": {"type": "draft-mtp", "n_max": 2, "p_min": 0.8},
+            "sampling": {"temp": 1.0, "top_p": 0.95},
+            "chat_template_file": "/templates/chat.jinja",
+            "chat_template_kwargs": {"enable_thinking": False},
+            "extra_flags": ["--foo bar"],
+        },
+        provenance={"spec": FieldSource.RECIPE},
+    )
+    assert cmd == (
+        "/opt/llama-server \\\n"
+        "  --model /models/model.gguf \\\n"
+        "  --mmproj /models/mmproj.gguf \\\n"
+        "  --no-mmproj-offload \\\n"
+        "  --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-p-min 0.8 \\\n"
+        "  --model-draft /models/draft.gguf \\\n"
+        "  -ctk q8_0 -ctv q8_0 --fit-ctx 131072 -c 8192 --parallel 1 \\\n"
+        "  --kv-unified \\\n"
+        "  --jinja \\\n"
+        "  -fa on \\\n"
+        "  --ctx-checkpoints 4 \\\n"
+        "  --cache-ram 16384 \\\n"
+        "  --port ${PORT} \\\n"
+        "  --host 127.0.0.1 \\\n"
+        "  --chat-template-file /templates/chat.jinja \\\n"
+        "  --temp 1.0 --top-p 0.95 \\\n"
+        "  --chat-template-kwargs '{\"enable_thinking\":false}'\n"
+        "  --foo bar"
+    )
+
+
+def test_the_container_rendering_carries_the_docker_head_and_the_flags() -> None:
+    command = LlamaServerEngine().render(
+        _container_request(hardware=Hardware(nvidia=True, nvidia_cdi=True))
+    )
+    cmd = command.cmd
+    assert cmd.startswith("docker run --init --rm \\")
+    assert "  --name ${MODEL_ID} \\" in cmd
+    assert "  -p 127.0.0.1:${PORT}:8080 \\" in cmd
+    assert f"  {IMAGE_REF} \\" in cmd
+    # The llama-server flags come after the image ref.
+    assert cmd.index(IMAGE_REF) < cmd.index("-m /models/model/model.gguf")
+    assert "  -m /models/model/model.gguf \\" in cmd
+
+
+def test_the_container_mounts_the_model_files_read_only() -> None:
+    files = _files(
+        main=Path("/blobs/main.gguf"),
+        filename="main.gguf",
+        mmproj=Path("/blobs/mmproj.gguf"),
+        draft=Path("/blobs/draft.gguf"),
+        is_mtp=True,
+    )
+    command = LlamaServerEngine().render(
+        _container_request(
+            hardware=Hardware(nvidia=True, nvidia_cdi=True),
+            files=files,
+            knobs={
+                "chat_template_file": "/templates/chat.jinja",
+                "spec": {"type": "draft-mtp", "n_max": 2},
+            },
+        )
+    )
+    cmd = command.cmd
+    assert "  -v /blobs/main.gguf:/models/model/main.gguf:ro \\" in cmd
+    assert "  -v /blobs/mmproj.gguf:/models/mmproj/mmproj.gguf:ro \\" in cmd
+    assert "  -v /blobs/draft.gguf:/models/draft/draft.gguf:ro \\" in cmd
+    assert "  -v /templates/chat.jinja:/models/template/chat.jinja:ro \\" in cmd
+    # The container paths are the ones the server is told to read.
+    assert "  --mmproj /models/mmproj/mmproj.gguf \\" in cmd
+    assert "  --model-draft /models/draft/draft.gguf \\" in cmd
+    assert "  --chat-template-file /models/template/chat.jinja" in cmd
+    # The host paths only ride in the mounts, never in the flags.
+    flags = cmd.split(IMAGE_REF)[1]
+    assert "/blobs/main.gguf" not in flags
+    assert "/blobs/mmproj.gguf" not in flags
+    assert "/blobs/draft.gguf" not in flags
+
+
+def test_the_container_drops_the_operator_port_and_host() -> None:
+    command = LlamaServerEngine().render(
+        _container_request(hardware=Hardware(nvidia=True, nvidia_cdi=True))
+    )
+    cmd = command.cmd
+    assert "--port 8080 --host 0.0.0.0" in cmd
+    assert "--port ${PORT}" not in cmd
+    assert "--host 127.0.0.1" not in cmd
+
+
+def test_the_device_env_rides_inside_the_container() -> None:
+    device = GpuDevice(vendor="nvidia", index=0, label="RTX 2060")
+    command = LlamaServerEngine().render(
+        _container_request(
+            hardware=Hardware(nvidia=True, nvidia_cdi=True),
+            device=device,
+        )
+    )
+    assert "  -e CUDA_VISIBLE_DEVICES=0 \\" in command.cmd
+    # Not a models.*.env entry: that would land on the docker client.
+    assert command.env == ()
+
+
+def test_the_gpu_arguments_follow_the_host_shape() -> None:
+    cdi = LlamaServerEngine().render(
+        _container_request(hardware=Hardware(nvidia=True, nvidia_cdi=True))
+    )
+    assert "  --gpus all \\" in cdi.cmd
+    assert "--runtime" not in cdi.cmd
+
+    legacy = LlamaServerEngine().render(
+        _container_request(hardware=Hardware(nvidia=True, nvidia_runtime=True))
+    )
+    assert "  --runtime nvidia \\" in legacy.cmd
+    assert "  --gpus driver=nvidia,count=all \\" in legacy.cmd
+    assert "--gpus all" not in legacy.cmd
+
+
+def test_the_vulkan_container_gets_the_render_node(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "genesis_worker.utils.gpu_docker.resolve_group_gids",
+        lambda names: (("render", "999"),),
+    )
+    command = LlamaServerEngine().render(
+        _container_request(
+            backend="vulkan",
+            hardware=Hardware(amd=True),
+        )
+    )
+    assert "  --device /dev/dri \\" in command.cmd
+    assert "  --group-add 999 \\" in command.cmd
+    assert "--gpus" not in command.cmd
+
+
+def test_the_cpu_container_has_no_gpu_arguments() -> None:
+    command = LlamaServerEngine().render(_container_request(backend="cpu", hardware=Hardware()))
+    assert "--gpus" not in command.cmd
+    assert "--runtime" not in command.cmd
+    assert "--device" not in command.cmd
+    assert "--group-add" not in command.cmd
+
+
+def test_the_container_entry_carries_the_stop_and_the_health_fields() -> None:
+    command = LlamaServerEngine().render(
+        _container_request(hardware=Hardware(nvidia=True, nvidia_cdi=True))
+    )
+    assert command.cmd_stop == "docker stop --time 30 ${MODEL_ID}"
+    assert command.check_endpoint == "/health"
+    assert command.proxy == "http://127.0.0.1:${PORT}"
+    assert command.unload_timeout_s == 60
+    assert command.env == ()
+    assert command.sidecars == ()
+
+
+def test_the_binary_knob_wins_for_its_model() -> None:
+    """An explicit binary path renders that model as a host binary."""
+    command = LlamaServerEngine().render(
+        _container_request(
+            hardware=Hardware(nvidia=True, nvidia_cdi=True),
+            knobs={"binary": "/opt/llama-server"},
+        )
+    )
+    assert command.cmd.startswith("/opt/llama-server \\")
+    assert "docker run" not in command.cmd
+    # The host binary still takes the device env.
+    assert command.env == ()
+
+
+def test_the_container_deployment_needs_no_binary() -> None:
+    """The computed layer does not turn an image into a binary."""
+    request = _container_request(hardware=Hardware(nvidia=True, nvidia_cdi=True))
+    computed = LlamaServerEngine().computed_knobs(request)
+    assert "binary" not in computed
+    assert LlamaServerEngine().render(request).cmd.startswith("docker run")

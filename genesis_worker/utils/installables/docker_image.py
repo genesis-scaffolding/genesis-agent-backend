@@ -128,13 +128,18 @@ class DockerImageInstall(ServiceInstall):
         target = version or self.installed_version()
         if target is None:
             return
-        subprocess.run(
-            ["docker", "rmi", f"{self._image_repo}:{target}"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=60.0,
-        )
+        try:
+            subprocess.run(
+                ["docker", "rmi", f"{self._image_repo}:{target}"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=60.0,
+            )
+        except (FileNotFoundError, OSError):
+            # No docker client on this host: the image cannot be removed,
+            # but the recorded selection still goes.
+            pass
         if target == self.installed_version() and self._selection_path.is_file():
             self._selection_path.unlink()
 

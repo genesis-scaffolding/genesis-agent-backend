@@ -37,7 +37,7 @@ from .engines import (
     engine_acquisition_kinds,
     engine_module,
 )
-from .engines.base import EngineOption, ModelKind
+from .engines.base import EngineIdentity, EngineOption, ModelKind
 from .engines.radiance import RADIANCE_INSTALLABLE_NAME
 from .engines.selection import select_engine_option
 from .export_pi_config import build_provider_from_configs, write_models_json
@@ -256,16 +256,13 @@ class LlamaSwapService(InferenceService):
         if record is None:
             raise KeyError(f"unknown installable {name!r}")
         installable = self._store.installables.get(name)
-        try:
-            active_binary = self.effective_llama_server_binary()
-        except RuntimeError:
-            active_binary = None
-        if installable is not None and active_binary is not None:
-            binary = installable.binary_path()
-            if binary is not None and str(binary) == active_binary:
+        active = self.effective_llama_server_artefact()
+        if installable is not None and active is not None:
+            identity = self._artefact_for_record(record)
+            if identity is not None and identity.ref == active.ref:
                 raise RuntimeError(
-                    f"cannot disable {name!r} while its binary is the active llama-server — "
-                    "select another variant first"
+                    f"cannot disable {name!r} while it is the active llama-server "
+                    "engine — select another variant first"
                 )
         if installable is not None:
             self.uninstall_installable(name)
@@ -320,11 +317,17 @@ class LlamaSwapService(InferenceService):
         return self._options.llama_server_variant
 
     def variant_keys(self) -> list[str]:
-        """Variant keys exposed by the currently enabled records."""
+        """The selection keys the service-level GGUF choice can name.
+
+        The legacy ``llama_server_variant`` setting is the service-level
+        choice for GGUF models, so it names the records of the engines
+        that serve them — not the keys of the engines that serve other
+        model kinds.
+        """
         return [
-            record.variant
-            for record in self._store.records
-            if (record.enabled and record.kind == "github_release" and record.variant is not None)
+            option.key
+            for option in self.engine_options()
+            if option.key is not None and ModelKind.GGUF.value in option.model_kinds
         ]
 
     def set_llama_server_variant(self, variant: str | None) -> None:
@@ -408,8 +411,14 @@ class LlamaSwapService(InferenceService):
         cleaned = [f.strip() for f in (flags or []) if f and f.strip()]
         self._options.hardcoded_flags = cleaned or None  # type: ignore[assignment]
 
-    def _default_llama_server_binary(self) -> str | None:
-        """Resolve the configured variant to an installed binary path."""
+    def _default_llama_server_artefact(self) -> EngineIdentity | None:
+        """The artefact the configured variant resolves to.
+
+        A host binary for a ``github_release`` record, a container image
+        for a ``docker_image`` one. ``None`` when the variant is unset
+        (the legacy path: the operator's own build) or when the
+        artefact is not installed.
+        """
         variant = self.llama_server_variant
         if variant is None:
             return None
@@ -418,36 +427,54 @@ class LlamaSwapService(InferenceService):
         record = self._record_for_variant(variant)
         if record is None:
             return None
-        installable = self._store.installables.get(record.name)
-        if installable is None:
-            return None
-        binary = installable.binary_path()
-        return str(binary) if binary is not None else None
+        return self._artefact_for_record(record)
 
     def _record_for_variant(self, variant: str) -> InstallableRecord | None:
+        """The enabled record whose selection key is this variant.
+
+        Kind-agnostic: the variant may name a host binary or a
+        container image.
+        """
         return next(
             (
                 record
                 for record in self._store.records
-                if (
-                    record.enabled and record.kind == "github_release" and record.variant == variant
-                )
+                if record.enabled and record.variant == variant
             ),
             None,
         )
 
-    def _auto_resolve(self) -> str | None:
-        """Force the installable whose backend matches the selected device."""
+    def _artefact_for_record(self, record: InstallableRecord) -> EngineIdentity | None:
+        """The artefact the record runs, if it is installed.
+
+        The engine module resolves the identity: a binary path for a
+        host-binary deployment, an image ref for a container one.
+        """
+        installable = self._store.installables.get(record.name)
+        if installable is None:
+            return None
+        engine = record.engine or self._seed_engine_type(record.name)
+        if engine is None:
+            return None
+        try:
+            module = engine_module(engine)
+        except UnknownEngineType:
+            return None
+        return module.resolve_identity(record, installable)
+
+    def _seed_engine_type(self, name: str) -> str | None:
+        """The engine type the seed record declares, if any."""
+        return next((record.engine for record in self._seeds if record.name == name), None)
+
+    def _auto_resolve(self) -> EngineIdentity | None:
+        """The artefact whose backend matches the selected device."""
         backend = self.effective_default_device.variant
         for record in self._store.records:
             if not record.enabled or record.backend != backend:
                 continue
-            installable = self._store.installables.get(record.name)
-            if installable is None:
-                continue
-            binary = installable.binary_path()
-            if binary is not None:
-                return str(binary)
+            identity = self._artefact_for_record(record)
+            if identity is not None:
+                return identity
         raise RuntimeError(
             f"default device requires llama-server-{backend} but it is not "
             "installed — install it via the Binaries page"
@@ -478,6 +505,7 @@ class LlamaSwapService(InferenceService):
             default_binary_rel=self._options.default_binary_rel,
             engine_options=self._generation_engine_options(),
             device=self.effective_default_device,
+            hardware=self._ctx.host_info.hardware,
             service_engine_keys=self._service_engine_keys(),
             engine_knobs=self._options.engines,
             engine_extra=self._engine_extra(),
@@ -539,16 +567,20 @@ class LlamaSwapService(InferenceService):
         ADR-039 Q3: a config that names a missing binary fails at model
         start, silently. The check runs before the regeneration, so the
         operator sees the error instead of a config with no models.
+
+        The artefact may be a host binary or a container image; either
+        way it has to be there.
         """
         variant = self.llama_server_variant
         if variant is None:
             return  # the legacy path: the operator's own binary
         if variant == "auto":
-            self._default_llama_server_binary()  # raises when the matching binary is missing
+            # raises when the matching artefact is missing
+            self._default_llama_server_artefact()
             return
         record = self._record_for_variant(variant)
-        installable = self._store.installables.get(record.name) if record is not None else None
-        if installable is None or installable.binary_path() is None:
+        identity = self._artefact_for_record(record) if record is not None else None
+        if identity is None:
             raise RuntimeError(
                 f"the {variant} llama-server variant is not installed — "
                 "install it via the Binaries page"
@@ -569,15 +601,22 @@ class LlamaSwapService(InferenceService):
                 )
 
     def is_ready_to_serve(self) -> bool:
-        """True iff a llama-server binary is reachable for config generation.
+        """True iff the engine the config will use is available.
 
-        Checked: the configured variant's binary is installed, or the
-        legacy ``default_binary_rel`` resolves to an existing file.
+        Checked: the configured variant's artefact is installed (a host
+        binary on disk, an image pulled), or the legacy
+        ``default_binary_rel`` resolves to an existing file.
         The Status and Config editor gates the "Regenerate config"
         button on this so the user can't write a config whose cmd
         references a missing binary.
         """
-        if self._default_llama_server_binary() is not None:
+        try:
+            artefact = self._default_llama_server_artefact()
+        except RuntimeError:
+            # The configured variant is not installed: not ready, but not
+            # a crash either — the Status page says so.
+            return False
+        if artefact is not None:
             return True
         return self._legacy_binary_exists()
 
@@ -590,10 +629,16 @@ class LlamaSwapService(InferenceService):
             path = self._ctx.repo_root / path
         return path.is_file()
 
-    def effective_llama_server_binary(self) -> str | None:
-        """Public name for the resolved binary path. The Status page uses
-        this to show what the config will pick."""
-        return self._default_llama_server_binary()
+    def effective_llama_server_artefact(self) -> EngineIdentity | None:
+        """The artefact the config will run: a binary path or an image ref.
+
+        The Status page uses this to show what the config will pick.
+        ``None`` when the configured variant is not installed.
+        """
+        try:
+            return self._default_llama_server_artefact()
+        except RuntimeError:
+            return None
 
     def resource_estimate(self) -> ServiceResourceEstimate:
         return ServiceResourceEstimate(

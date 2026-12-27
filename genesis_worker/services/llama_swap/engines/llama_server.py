@@ -4,6 +4,14 @@ llama-server serves GGUF models. Its knob vocabulary is llama-server's
 own: the KV cache is a quant flag (``q8_0`` / ``q4_0``), not a dtype
 name, and the binary path is an escape hatch for the forks we track.
 The module renders the command line: the core never names a quant flag.
+
+Two deployments, one engine. The **binary** deployment runs a
+host-installed ``llama-server``; the **container** deployment runs the
+official ``ghcr.io/ggml-org/llama.cpp`` image. The deployment follows
+from the acquisition kind of the record the option resolved to, and the
+explicit ``binary`` knob wins for its model: an operator with their own
+build gets a host binary for that model in a config file that also
+holds containers.
 """
 
 from __future__ import annotations
@@ -11,15 +19,18 @@ from __future__ import annotations
 import json
 import shlex
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ....contracts import ComputeDevice
+from ....utils.gpu_docker import nvidia_gpu_args, vulkan_gpu_args
 from .base import (
     AgentModelInfo,
     Deployment,
     DetectedFileSet,
     EngineCommand,
+    EngineIdentity,
     EngineModule,
     EngineRenderRequest,
 )
@@ -70,6 +81,38 @@ _SAMPLING_FLAGS: dict[str, str] = {
     "presence_penalty": "--presence-penalty",
     "repeat_penalty": "--repeat-penalty",
 }
+
+# --- the container deployment ---------------------------------------------
+# The image's own port and host: the upstream image sets
+# ``LLAMA_ARG_PORT=8080`` / ``LLAMA_ARG_HOST=0.0.0.0`` and declares a
+# HEALTHCHECK against ``http://localhost:8080/health``. The host port is
+# llama-swap's ``${PORT}``; the published port is bound to loopback, so
+# a model's port is not exposed on every interface of the node.
+CONTAINER_PORT = 8080
+CONTAINER_HOST = "0.0.0.0"
+
+# Where the mounted files live inside the container.
+CONTAINER_MODEL_DIR = "/models/model"
+CONTAINER_MMPROJ_DIR = "/models/mmproj"
+CONTAINER_DRAFT_DIR = "/models/draft"
+CONTAINER_TEMPLATE_DIR = "/models/template"
+
+# The endpoint the image's health check probes.
+HEALTH_ENDPOINT = "/health"
+
+# How long the container gets to shut down cleanly before docker kills it.
+STOP_GRACE_S = 30
+
+# How long an unload may take before llama-swap forces it.
+UNLOAD_TIMEOUT_S = 60
+
+
+@dataclass(frozen=True)
+class ContainerFile:
+    """One host file mounted into the container, read-only."""
+
+    host_path: str
+    container_path: str
 
 
 def env_for(backend: str | None, device: ComputeDevice | None) -> tuple[str, ...]:
@@ -210,11 +253,17 @@ class LlamaServerEngine(EngineModule):
     def computed_knobs(self, request: EngineRenderRequest) -> Mapping[str, Any]:
         """The artefact this option runs and the size-based fallbacks."""
         computed: dict[str, Any] = {}
-        binary = request.identity.ref if request.identity is not None else None
-        if not binary:
+        identity = request.identity
+        if identity is None:
+            # The legacy path: no engine option serves this model, so the
+            # operator's own build is the artefact.
             binary = request.extra.get("legacy_binary_rel")
-        if binary:
-            computed["binary"] = str(binary)
+            if binary:
+                computed["binary"] = str(binary)
+        elif identity.deployment == Deployment.BINARY:
+            # A container option runs an image, not a binary: the binary
+            # knob stays unset unless the operator names one.
+            computed["binary"] = str(identity.ref)
         files = request.files
         if files is None:
             return computed
@@ -227,22 +276,35 @@ class LlamaServerEngine(EngineModule):
         return computed
 
     def render(self, request: EngineRenderRequest) -> EngineCommand:
-        if request.identity is not None and request.identity.deployment is Deployment.CONTAINER:
-            raise NotImplementedError(
-                "the llama-server container deployment lands with the image switch"
-            )
-        files = request.files
-        if files is None:
+        """The llama-swap entry for this model, in the deployment it runs.
+
+        An explicit ``binary`` knob wins: that model runs as a host
+        binary, in a config file that may also hold container entries.
+        """
+        if request.files is None:
             raise ValueError("the llama-server engine needs the model's files")
+        files = request.files
         binary = request.knobs.get("binary")
-        if not binary and request.identity is not None:
-            binary = request.identity.ref
-        if not binary:
+        if binary:
+            return self._render_binary(request, files, str(binary))
+        identity = request.identity
+        if identity is None:
             raise ValueError(
-                "no llama-server binary for this model — install one via the Binaries page"
+                "no llama-server engine for this model — install one via the Binaries page"
             )
+        if identity.deployment == Deployment.CONTAINER:
+            return self._render_container(request, files, identity)
+        return self._render_binary(request, files, identity.ref)
+
+    def _render_binary(
+        self,
+        request: EngineRenderRequest,
+        files: DetectedFileSet,
+        binary: str,
+    ) -> EngineCommand:
+        """The host-binary deployment: today's command, unchanged."""
         cmd = render_llama_server_cmd(
-            binary=str(binary),
+            binary=binary,
             files=files,
             knobs=request.knobs,
             provenance=request.extra.get("provenance") or {},
@@ -254,6 +316,51 @@ class LlamaServerEngine(EngineModule):
             env=env_for(request.option.backend, request.device),
             ttl=0,
         )
+
+    def _render_container(
+        self,
+        request: EngineRenderRequest,
+        files: DetectedFileSet,
+        identity: EngineIdentity,
+    ) -> EngineCommand:
+        """The container deployment: a ``docker run`` of the image."""
+        cmd = render_llama_server_container_cmd(
+            image_ref=identity.ref,
+            files=files,
+            knobs=request.knobs,
+            provenance=request.extra.get("provenance") or {},
+            hardcoded_flags=request.extra.get("hardcoded_flags"),
+            gpu_args=self._gpu_args(request),
+            device_env=env_for(request.option.backend, request.device),
+        )
+        return EngineCommand(
+            cmd=cmd,
+            cmd_stop=f"docker stop --time {STOP_GRACE_S} ${{MODEL_ID}}",
+            check_endpoint=HEALTH_ENDPOINT,
+            proxy="http://127.0.0.1:${PORT}",
+            # The device env rides inside the container: llama-swap's
+            # ``models.*.env`` would land on the ``docker`` client.
+            env=(),
+            ttl=0,
+            unload_timeout_s=UNLOAD_TIMEOUT_S,
+        )
+
+    def _gpu_args(self, request: EngineRenderRequest) -> tuple[str, ...]:
+        """The docker arguments that give the container the host's GPU.
+
+        The shape comes from the host snapshot the framework collects:
+        the NVIDIA OCI runtime, the NVIDIA CDI specs, or the Vulkan
+        render node. A CPU option gets nothing.
+        """
+        backend = request.option.backend
+        if backend == "cuda":
+            hardware = request.extra.get("hardware")
+            if hardware is None:
+                return ()
+            return nvidia_gpu_args(hardware).as_args()
+        if backend == "vulkan":
+            return vulkan_gpu_args()
+        return ()
 
     def agent_export(self, request: EngineRenderRequest) -> AgentModelInfo:
         context_window = _first_int(request.knobs, ("ctx_size", "ctx_min"))
@@ -276,19 +383,119 @@ def render_llama_server_cmd(
     provenance: Mapping[str, Any],
     hardcoded_flags: tuple[str, ...] | None = None,
 ) -> str:
-    """The llama-server command line for one model.
+    """The llama-server command line for one model, on the host.
 
     Reads the resolved knob values; the core hands over the values, the
     engine decides what they mean on the command line.
     """
+    sections: list[str] = [f"{binary} \\"]
+    sections.extend(
+        _llama_server_sections(
+            files=files,
+            knobs=knobs,
+            provenance=provenance,
+            model_flag="--model",
+            model_path=str(files.main),
+            mmproj_path=str(files.mmproj) if files.mmproj else None,
+            draft_path=str(files.draft) if files.draft else None,
+            template_path=_template_path(knobs),
+            flags=hardcoded_flags if hardcoded_flags is not None else DEFAULT_HARDCODED_FLAGS,
+        )
+    )
+    if sections and sections[-1].endswith(" \\"):
+        sections[-1] = sections[-1][:-2]
+    return "\n".join(sections)
+
+
+def render_llama_server_container_cmd(
+    *,
+    image_ref: str,
+    files: DetectedFileSet,
+    knobs: Mapping[str, Any],
+    provenance: Mapping[str, Any],
+    hardcoded_flags: tuple[str, ...] | None = None,
+    gpu_args: tuple[str, ...] = (),
+    device_env: tuple[str, ...] = (),
+) -> str:
+    """The ``docker run`` command that serves one model from the image.
+
+    The container's shape:
+
+    - ``--init`` so the container's PID 1 forwards SIGTERM and reaps the
+      child; without it the ``docker stop`` kills the wrapper and the
+      server dies uncleanly.
+    - ``--rm`` so an unloaded model leaves nothing behind.
+    - the published port bound to ``127.0.0.1``: llama-swap's proxy is
+      the only client, and ``-p ${PORT}:8080`` would publish every
+      model's port on every interface of the node.
+    - the model's files mounted read-only, at fixed container paths. The
+      mount source is the resolved blob, not the snapshot symlink: the
+      symlink points outside the mount and would dangle inside.
+    - the device env passed with ``-e``: llama-swap's ``models.*.env``
+      would land on the ``docker`` client, not the server.
+    - the container's own ``--port`` / ``--host``: the operator's
+      ``--port ${PORT}`` / ``--host 127.0.0.1`` are dropped, because the
+      host port is published and the server must listen on every
+      interface of the container to be reachable through it.
+    """
+    mounts, paths = _container_mounts(files, knobs)
+    flags = _container_flags(
+        hardcoded_flags if hardcoded_flags is not None else DEFAULT_HARDCODED_FLAGS
+    )
+    sections: list[str] = [
+        "docker run --init --rm \\",
+        "  --name ${MODEL_ID} \\",
+        f"  -p 127.0.0.1:${{PORT}}:{CONTAINER_PORT} \\",
+    ]
+    for mount in mounts:
+        sections.append(f"  -v {mount.host_path}:{mount.container_path}:ro \\")
+    for arg in gpu_args:
+        sections.append(f"  {arg} \\")
+    for entry in device_env:
+        sections.append(f"  -e {entry} \\")
+    sections.append(f"  {image_ref} \\")
+    sections.extend(
+        _llama_server_sections(
+            files=files,
+            knobs=knobs,
+            provenance=provenance,
+            model_flag="-m",
+            model_path=paths["model"],
+            mmproj_path=paths.get("mmproj"),
+            draft_path=paths.get("draft"),
+            template_path=paths.get("template"),
+            flags=flags,
+        )
+    )
+    if sections and sections[-1].endswith(" \\"):
+        sections[-1] = sections[-1][:-2]
+    return "\n".join(sections)
+
+
+def _llama_server_sections(
+    *,
+    files: DetectedFileSet,
+    knobs: Mapping[str, Any],
+    provenance: Mapping[str, Any],
+    model_flag: str,
+    model_path: str,
+    mmproj_path: str | None,
+    draft_path: str | None,
+    template_path: str | None,
+    flags: tuple[str, ...],
+) -> list[str]:
+    """The llama-server arguments, one section per line.
+
+    Shared by the two deployments: the paths differ (host or container),
+    the flags do not.
+    """
     sections: list[str] = []
-    sections.append(f"{binary} \\")
-    sections.append(f"  --model {files.main} \\")
+    sections.append(f"  {model_flag} {model_path} \\")
 
-    if files.mmproj:
-        sections.append(f"  --mmproj {files.mmproj} \\")
+    if mmproj_path:
+        sections.append(f"  --mmproj {mmproj_path} \\")
 
-    if files.mmproj and knobs.get("mmproj_offload") is True:
+    if mmproj_path and knobs.get("mmproj_offload") is True:
         sections.append("  --no-mmproj-offload \\")
 
     spec = knobs.get("spec")
@@ -303,8 +510,8 @@ def render_llama_server_cmd(
         if "p_min" in spec:
             spec_parts.extend(["--spec-draft-p-min", str(spec["p_min"])])
         sections.append("  " + " ".join(spec_parts) + " \\")
-        if files.draft:
-            sections.append(f"  --model-draft {files.draft} \\")
+        if draft_path:
+            sections.append(f"  --model-draft {draft_path} \\")
 
     runtime: list[str] = []
     kv_cache = knobs.get("kv_cache")
@@ -336,14 +543,11 @@ def render_llama_server_cmd(
     # Always-injected flags (structural + the multi-user memory policy),
     # one per line so the generated cmd reads like the hand-authored
     # configs the generator predates.
-    for flag in hardcoded_flags if hardcoded_flags is not None else DEFAULT_HARDCODED_FLAGS:
+    for flag in flags:
         sections.append(f"  {flag} \\")
 
-    chat_template_file = knobs.get("chat_template_file")
-    if chat_template_file:
-        sections.append(
-            f"  --chat-template-file {resolve_template_file(str(chat_template_file))} \\"
-        )
+    if template_path:
+        sections.append(f"  --chat-template-file {template_path} \\")
 
     sampling = knobs.get("sampling")
     if sampling:
@@ -363,10 +567,59 @@ def render_llama_server_cmd(
     if extra_flags:
         sections.append("  " + " \\\n  ".join(extra_flags) + " \\")
 
-    if sections and sections[-1].endswith(" \\"):
-        sections[-1] = sections[-1][:-2]
+    return sections
 
-    return "\n".join(sections)
+
+def _template_path(knobs: Mapping[str, Any]) -> str | None:
+    """The host path of the chat-template file, if the model has one."""
+    template = knobs.get("chat_template_file")
+    if not template:
+        return None
+    return resolve_template_file(str(template))
+
+
+def _container_mounts(
+    files: DetectedFileSet,
+    knobs: Mapping[str, Any],
+) -> tuple[tuple[ContainerFile, ...], Mapping[str, str]]:
+    """The files mounted into the container, and their container paths.
+
+    Four host paths become read-only bind mounts: the main weight, the
+    mmproj, the MTP draft and the chat-template file. The mount source
+    is the resolved blob, not the snapshot symlink.
+
+    The container path carries a readable name: the catalog's name for
+    the weight file, and the blob's name for the rest (the catalog
+    names the entry's main file only).
+    """
+    mounts: list[ContainerFile] = []
+    paths: dict[str, str] = {}
+    if files.main is not None:
+        name = Path(files.filename).name or Path(files.main).name
+        paths["model"] = f"{CONTAINER_MODEL_DIR}/{name}"
+        mounts.append(ContainerFile(str(files.main), paths["model"]))
+    if files.mmproj is not None:
+        paths["mmproj"] = f"{CONTAINER_MMPROJ_DIR}/{Path(files.mmproj).name}"
+        mounts.append(ContainerFile(str(files.mmproj), paths["mmproj"]))
+    if files.draft is not None:
+        paths["draft"] = f"{CONTAINER_DRAFT_DIR}/{Path(files.draft).name}"
+        mounts.append(ContainerFile(str(files.draft), paths["draft"]))
+    template = _template_path(knobs)
+    if template is not None:
+        paths["template"] = f"{CONTAINER_TEMPLATE_DIR}/{Path(template).name}"
+        mounts.append(ContainerFile(template, paths["template"]))
+    return tuple(mounts), paths
+
+
+def _container_flags(flags: tuple[str, ...]) -> tuple[str, ...]:
+    """The injected flags for the container.
+
+    The operator's ``--port`` / ``--host`` are dropped: the container
+    listens on its own port and on every interface of the container, and
+    the host port is published to it.
+    """
+    kept = tuple(flag for flag in flags if flag.split(" ", 1)[0] not in ("--port", "--host"))
+    return (*kept, f"--port {CONTAINER_PORT} --host {CONTAINER_HOST}")
 
 
 def _first_int(knobs: Mapping[str, Any], names: tuple[str, ...]) -> int | None:
@@ -381,14 +634,25 @@ ENGINE_MODULE = LlamaServerEngine()
 
 
 __all__ = [
+    "CONTAINER_DRAFT_DIR",
+    "CONTAINER_HOST",
+    "CONTAINER_MMPROJ_DIR",
+    "CONTAINER_MODEL_DIR",
+    "CONTAINER_PORT",
+    "CONTAINER_TEMPLATE_DIR",
     "DATA_DIR",
     "DEFAULT_HARDCODED_FLAGS",
     "DEFAULT_KV_QUANT_OVER",
     "DEFAULT_MMPROJ_OFFLOAD_OVER",
     "ENGINE_MODULE",
+    "HEALTH_ENDPOINT",
     "KV_CACHE_TYPES",
+    "STOP_GRACE_S",
+    "UNLOAD_TIMEOUT_S",
+    "ContainerFile",
     "LlamaServerEngine",
     "env_for",
     "render_llama_server_cmd",
+    "render_llama_server_container_cmd",
     "resolve_template_file",
 ]

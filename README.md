@@ -17,11 +17,17 @@ A toolkit for managing GGUF models behind [llama-swap](https://github.com/mostly
 ## llama-swap installables
 
 The llama-swap service builds its installables from declarative records. The five
-built-ins (the llama-swap proxy plus CPU, Vulkan, and CUDA llama-server builds,
-and the Radiance container image) ship as seed records in
+built-ins (the llama-swap proxy plus the CPU, Vulkan, and CUDA llama-server
+images, and the Radiance container image) ship as seed records in
 `genesis_worker/services/llama_swap/data/installables.yaml`. The Binaries page
 lets you add, edit, enable, disable, or remove any record, including the
 built-ins.
+
+The llama-server records are the official `ghcr.io/ggml-org/llama.cpp` images:
+the config generator runs the image as a container, mounts the model files
+read-only, binds the model's published port to `127.0.0.1`, and stops the
+container on unload. A per-model `binary` override still renders that model as
+a host binary — for the forks we track — in the same config file.
 
 Radiance `.rad` models are served through llama-swap as a second engine kind.
 The config generator starts the installed Radiance container on demand, mounts

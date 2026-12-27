@@ -1105,6 +1105,75 @@ def test_emit_payload_omits_env_when_empty(tmp_path: Path) -> None:
     assert "env" not in first_model
 
 
+# ---------------------------------------------------------------------------
+# The container deployment, end to end
+# ---------------------------------------------------------------------------
+
+
+def _container_option(
+    *,
+    name: str = "llama-server-cuda",
+    key: str = "cuda",
+    backend: str = "cuda",
+    image: str = "ghcr.io/ggml-org/llama.cpp:server-cuda",
+) -> EngineOption:
+    """The container engine option: the image the engine runs."""
+    return EngineOption(
+        name=name,
+        engine_type="llama-server",
+        key=key,
+        backend=backend,
+        model_kinds=("gguf",),
+        identity=EngineIdentity(deployment=Deployment.CONTAINER, ref=image),
+    )
+
+
+def _container_options(tmp_path: Path, **overrides: object) -> BuildOptions:
+    from genesis_worker.contracts.host import Hardware
+
+    options: dict[str, Any] = {
+        "repo_root": tmp_path,
+        "engine_options": (_container_option(),),
+        "device": _device("nvidia", 0, "RTX 2060"),
+        "hardware": Hardware(nvidia=True, nvidia_cdi=True),
+    }
+    options.update(overrides)
+    return BuildOptions(**options)
+
+
+def test_the_container_deployment_reaches_the_yaml_payload(tmp_path: Path) -> None:
+    """The image switch is wired into the generated llama-swap entry."""
+    from genesis_worker.services.llama_swap.generate_config import (
+        build_config,
+        emit_payload,
+    )
+
+    entries = build_config(_catalog(), _recipes(), options=_container_options(tmp_path))
+    payload = emit_payload(entries, root="/tmp", generated_at="2026-01-01T00:00:00+00:00")
+    model = next(iter(payload["models"].values()))
+    cmd = model["cmd"]
+    assert "docker run --init --rm" in cmd
+    assert "--name ${MODEL_ID}" in cmd
+    assert "-p 127.0.0.1:${PORT}:8080" in cmd
+    assert "ghcr.io/ggml-org/llama.cpp:server-cuda" in cmd
+    assert "--gpus all" in cmd
+    assert "-e CUDA_VISIBLE_DEVICES=0" in cmd
+    assert model["cmdStop"] == "docker stop --time 30 ${MODEL_ID}"
+    assert model["checkEndpoint"] == "/health"
+    assert model["proxy"] == "http://127.0.0.1:${PORT}"
+    assert model["unloadTimeout"] == 60
+    # The device env rides inside the container, not on the docker client.
+    assert "env" not in model
+
+
+def test_a_binary_knob_renders_that_model_as_a_host_binary(tmp_path: Path) -> None:
+    """An explicit binary path wins for its model, in a config of containers."""
+    binary = tmp_path / "prism-llama-server"
+    evaluated = _evaluate(_recipe(binary=str(binary)), _container_options(tmp_path))
+    assert evaluated.cmd.startswith(f"{binary} \\")
+    assert "docker run" not in evaluated.cmd
+
+
 def _catalog():
     from genesis_worker.contracts.catalog import Catalog, ModelEntry, ModelPiece
 

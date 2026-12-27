@@ -7,33 +7,33 @@ installables:
     asset_pattern: "*_linux_amd64.tar.gz"
     binary_name: llama-swap
     checksums_asset_suffix: "_checksums.txt"
-  - kind: github_release
+  - kind: docker_image
     name: llama-server-cuda
-    label: llama-server (CUDA, genesis-scaffolding)
+    label: llama-server (CUDA, official image)
     engine: llama-server
     variant: cuda
     backend: cuda
-    repo: genesis-scaffolding/llama.cpp-cuda
-    asset_pattern: "llama.cpp-*-cuda-*-amd64.tar.gz"
-    binary_name: llama-server
-  - kind: github_release
+    image: ghcr.io/ggml-org/llama.cpp
+    tag_pattern: "server-cuda*"
+    default_tag: server-cuda
+  - kind: docker_image
     name: llama-server-cpu
-    label: llama-server (CPU, upstream)
+    label: llama-server (CPU, official image)
     engine: llama-server
     variant: cpu
     backend: cpu
-    repo: ggml-org/llama.cpp
-    asset_pattern: "llama-*-bin-ubuntu-x64.tar.gz"
-    binary_name: llama-server
-  - kind: github_release
+    image: ghcr.io/ggml-org/llama.cpp
+    tag_pattern: "server,server-b[0-9]*"
+    default_tag: server
+  - kind: docker_image
     name: llama-server-vulkan
-    label: llama-server (Vulkan, upstream)
+    label: llama-server (Vulkan, official image)
     engine: llama-server
     variant: vulkan
     backend: vulkan
-    repo: ggml-org/llama.cpp
-    asset_pattern: "llama-*-bin-ubuntu-vulkan-x64.tar.gz"
-    binary_name: llama-server
+    image: ghcr.io/ggml-org/llama.cpp
+    tag_pattern: "server-vulkan*"
+    default_tag: server-vulkan
   - kind: docker_image
     name: radiance
     label: Radiance engine (container)

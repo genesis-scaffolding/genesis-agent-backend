@@ -81,7 +81,7 @@ with st.container(border=True):
         ready = svc.is_ready_to_serve()
         if not ready:
             st.warning(
-                "No llama-server binary available. Install a variant via the "
+                "No llama-server engine available. Install a variant via the "
                 "Binaries page or set the legacy fallback to a valid path."
             )
         if st.button("↻ Regenerate config", key="status-regen", disabled=not ready):
@@ -128,15 +128,15 @@ with st.container(border=True):
         key="status-variant",
         on_change=_on_variant_change,
     )
-    resolved = svc.effective_llama_server_binary()
+    resolved = svc.effective_llama_server_artefact()
     if resolved is not None:
-        st.success(f"Resolved: `{resolved}`")
+        st.success(f"Resolved: `{resolved.ref}` ({resolved.deployment})")
     else:
         legacy = svc._options.default_binary_rel
         if legacy:
             st.warning(f"No variant matched. Falling back to legacy: `{legacy}`")
         else:
-            st.error("No llama-server binary available. Install a variant via the Binaries page.")
+            st.error("No llama-server engine available. Install a variant via the Binaries page.")
 
 
 # --- Default device --------------------------------------------------------

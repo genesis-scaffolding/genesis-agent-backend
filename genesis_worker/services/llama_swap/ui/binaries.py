@@ -252,15 +252,16 @@ def _render_installable_form() -> None:
             "Optional — the Name is shown when this is empty.",
         )
 
+        variant_key = f"installable-variant-{revision}"
+        _set_default(variant_key, str(draft.get("variant", "") or ""))
+        variant = st.text_input(
+            "Variant key (optional)",
+            key=variant_key,
+            help="A short key for this build, e.g. `cuda`. It must be unique across "
+            "installables and selects the engine from the command line.",
+        )
+
         if kind == _KIND_GITHUB:
-            variant_key = f"installable-variant-{revision}"
-            _set_default(variant_key, str(draft.get("variant", "") or ""))
-            variant = st.text_input(
-                "Variant key (optional)",
-                key=variant_key,
-                help="A short key for this build, e.g. `cuda`. It must be unique across "
-                "installables and selects the binary from the command line.",
-            )
             default_pattern = str(draft.get("asset_pattern", "") or "")
             if selected_asset is not None:
                 candidate_tag = candidate.tag if candidate is not None else ""
@@ -275,21 +276,6 @@ def _render_installable_form() -> None:
                 key=pattern_key,
                 help="Glob matched against the release asset names, ignoring case, e.g. "
                 "`llama-*-bin-ubuntu-x64.tar.gz`. Exactly one asset per release should match.",
-            )
-            backend_options = ["cuda", "vulkan", "rocm", "cpu"]
-            default_backend = str(draft.get("backend", "") or "")
-            if selected_asset is not None:
-                default_backend = guess_backend(selected_asset.name)
-            if default_backend not in backend_options:
-                default_backend = "cpu"
-            backend_key = f"installable-backend-{revision}"
-            _set_default(backend_key, default_backend)
-            backend = st.selectbox(
-                "Backend",
-                backend_options,
-                key=backend_key,
-                help="Which accelerator the binary needs — `cuda`, `vulkan`, `rocm` or "
-                "`cpu`. It is read from the asset name when you fetch a release.",
             )
         else:
             image_key = f"installable-image-{revision}"
@@ -316,6 +302,22 @@ def _render_installable_form() -> None:
                 help="The tag pulled when no version is picked, e.g. `server-cuda`. "
                 "It should match the tag pattern.",
             )
+
+        backend_options = ["cuda", "vulkan", "rocm", "cpu"]
+        default_backend = str(draft.get("backend", "") or "")
+        if selected_asset is not None:
+            default_backend = guess_backend(selected_asset.name)
+        if default_backend not in backend_options:
+            default_backend = "cpu"
+        backend_key = f"installable-backend-{revision}"
+        _set_default(backend_key, default_backend)
+        backend = st.selectbox(
+            "Backend",
+            backend_options,
+            key=backend_key,
+            help="Which accelerator the build needs — `cuda`, `vulkan`, `rocm` or "
+            "`cpu`. It is read from the asset name when you fetch a release.",
+        )
 
         submitted = st.form_submit_button(
             "Edit" if editing else "Add",
@@ -364,7 +366,7 @@ def _render_installable_form() -> None:
         "label": label.strip() or None,
         "enabled": bool(draft.get("enabled", True)),
         "primary": bool(draft.get("primary", False)),
-        "variant": clean_variant if kind == _KIND_GITHUB else None,
+        "variant": clean_variant,
         "engine": draft.get("engine") or None,
     }
     lookup_warning: str | None = None
@@ -391,6 +393,7 @@ def _render_installable_form() -> None:
                 raise ValueError("Image is required")
             record = DockerImageRecord(
                 **common,
+                backend=backend,
                 image=image.strip(),
                 tag_pattern=tag_pattern.strip() or None,
                 default_tag=default_tag.strip() or "latest",

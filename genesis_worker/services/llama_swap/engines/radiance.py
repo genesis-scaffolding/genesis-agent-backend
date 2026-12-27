@@ -7,8 +7,7 @@ container, so it has no host-binary deployment.
 from __future__ import annotations
 
 import shlex
-import subprocess
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -17,6 +16,7 @@ from typing import Any
 import yaml
 
 from ....contracts import ServiceInstall
+from ....utils.gpu_docker import resolve_group_gids
 from ....utils.installables import DockerImageRecord, InstallableRecord
 from .base import (
     AgentModelInfo,
@@ -135,28 +135,6 @@ class RadianceSettings:
     # Where the generated radiance file is written on the host.
     config_dir: Path | None = None
     config_container_path: str = CONTAINER_CONFIG_PATH
-
-
-def resolve_group_gids(names: Iterable[str]) -> tuple[tuple[str, str], ...]:
-    """Resolve host group names to numeric GIDs, omitting groups that do not exist."""
-    resolved: list[tuple[str, str]] = []
-    for name in names:
-        try:
-            result = subprocess.run(
-                ["getent", "group", name],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        except (FileNotFoundError, OSError):
-            return ()
-        if result.returncode != 0:
-            continue
-        fields = result.stdout.strip().split(":")
-        if len(fields) < 3 or not fields[2].isdigit():
-            continue
-        resolved.append((name, fields[2]))
-    return tuple(resolved)
 
 
 def container_model_path(filename: str) -> str:

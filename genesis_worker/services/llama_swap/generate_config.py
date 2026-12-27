@@ -27,7 +27,7 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 
-from ...contracts import Catalog, ComputeDevice, ModelEntry
+from ...contracts import Catalog, ComputeDevice, Hardware, ModelEntry
 from .engines import engine_module, engine_module_for_kind
 from .engines.base import (
     AgentModelInfo,
@@ -113,6 +113,10 @@ class BuildOptions:
     ``engine_knobs`` is the service-level knob slice, per engine type.
     ``engine_extra`` is the per-engine-type context the service supplies
     (the radiance deployment: the render groups, the config directory).
+
+    ``hardware`` is the host's GPU snapshot. An engine that runs in a
+    container needs it to ask the daemon for the right GPU access
+    (the NVIDIA OCI runtime, the CDI specs, the Vulkan render node).
     """
 
     repo_root: Path
@@ -121,6 +125,7 @@ class BuildOptions:
     default_binary_rel: str = DEFAULT_BINARY_REL
     engine_options: tuple[EngineOption, ...] = ()
     device: ComputeDevice | None = None
+    hardware: Hardware | None = None
     service_engine_keys: Mapping[str, str] = field(default_factory=dict)
     engine_knobs: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     engine_extra: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
@@ -568,6 +573,7 @@ def evaluate_recipe(
         "mmproj_offload_over": options.mmproj_offload_over,
         "reasoning_effort": reasoning_effort,
         "deployment": dict(options.engine_extra.get(module.engine_type, {})),
+        "hardware": options.hardware,
     }
     request = EngineRenderRequest(
         option=option or _legacy_option(module.engine_type, files.model_kind),

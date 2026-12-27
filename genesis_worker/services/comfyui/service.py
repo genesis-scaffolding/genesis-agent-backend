@@ -19,6 +19,7 @@ from ...contracts import (
     StopResult,
     UiPage,
 )
+from ...utils.gpu_docker import nvidia_gpu_args
 from . import lifecycle
 from .install import ComfyUiImage
 from .options import ComfyUiOptions
@@ -280,25 +281,19 @@ class ComfyUiService(InferenceService):
         group_add: str | None = None
         extra_env: dict[str, str] = {}
         if variant == "cuda" and has_variant_gpu:
-            if self._hardware.nvidia_runtime:
-                # Legacy path (Docker ≤28 with the nvidia OCI runtime
-                # registered). The daemon honours `--runtime nvidia`; the
-                # toolkit injects /dev/nvidia* via the OCI hook chain.
-                runtime = self._options.runtime
-                gpu_flags = [
-                    f"driver={self._options.gpu_driver}",
-                    f"count={self._options.gpu_count}",
-                ]
-            elif self._hardware.nvidia_cdi:
-                # Modern path (Docker 29+ where the legacy OCI runtime is
-                # no longer registered, but nvidia-container-toolkit's
-                # CDI specs are present). Native `--gpus all` lets the
-                # daemon inject devices via CDI — no `--runtime` needed.
-                gpu_flags = ["all"]
-            # else: NVIDIA card present but neither legacy runtime nor
-            # CDI specs available. Container starts without a GPU; the
-            # user sees the PyTorch "no NVIDIA driver" message and knows
-            # to install nvidia-container-toolkit.
+            # The shape is the host's to say: the legacy OCI runtime or
+            # the CDI specs (see utils.gpu_docker). Neither means the
+            # container starts without a GPU; the user sees the PyTorch
+            # "no NVIDIA driver" message and knows to install
+            # nvidia-container-toolkit.
+            gpu = nvidia_gpu_args(
+                self._hardware,
+                runtime=self._options.runtime,
+                driver=self._options.gpu_driver,
+                count=self._options.gpu_count,
+            )
+            runtime = gpu.runtime
+            gpu_flags = list(gpu.gpu_flags) or None
         elif variant == "rocm" and has_variant_gpu:
             # ROCm has no Docker runtime/CDI integration — the container
             # gets direct device passthrough (KFD + render nodes) and the

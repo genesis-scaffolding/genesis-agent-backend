@@ -14,6 +14,7 @@ import yaml
 from genesis_worker import GenesisWorker
 from genesis_worker.contracts.host import Hardware, HostInfo
 from genesis_worker.services.llama_swap import LlamaSwapService
+from genesis_worker.services.llama_swap.engines.base import Deployment
 from genesis_worker.services.llama_swap.generate_config import (
     is_config_stale,
     read_generated_at,
@@ -21,6 +22,7 @@ from genesis_worker.services.llama_swap.generate_config import (
 from genesis_worker.services.llama_swap.recipes import BUNDLED_RECIPES_PATH
 from genesis_worker.settings import PathsSettings, Settings
 from genesis_worker.tests._factories import service_ctx
+from genesis_worker.utils.installables import DockerImageRecord
 
 
 @pytest.fixture(autouse=True)
@@ -424,11 +426,28 @@ def test_start_rejects_when_no_install(tmp_path: Path) -> None:
 
 
 def test_llama_server_cuda_binary_path_resolves_nested_layout(tmp_path: Path) -> None:
-    """ai-dock's tarball extracts to ``cuda-12.8/llama-server`` — glob finds it."""
+    """ai-dock's tarball extracts to ``cuda-12.8/llama-server`` — glob finds it.
+
+    The seed record is the official image now; an operator's override
+    keeps the host binary, and the layout still resolves.
+    """
     from genesis_worker.utils.installables import GithubReleaseInstall
 
-    svc = LlamaSwapService(service_ctx(tmp_path))
-    installable = svc.installs()[1]
+    svc = LlamaSwapService(
+        service_ctx(
+            tmp_path,
+            options={
+                "installables": [
+                    _release_record(
+                        "llama-server-cuda",
+                        "genesis-scaffolding/llama.cpp-cuda",
+                        "llama.cpp-*-cuda-*-amd64.tar.gz",
+                    )
+                ]
+            },
+        )
+    )
+    installable = next(i for i in svc.installs() if i.name == "llama-server-cuda")
     assert isinstance(installable, GithubReleaseInstall)
     assert installable.record.binary_name == "llama-server"
     assert installable.name == "llama-server-cuda"
@@ -450,19 +469,38 @@ def test_llama_server_cuda_binary_path_resolves_nested_layout(tmp_path: Path) ->
 # ---------------------------------------------------------------------------
 
 
-def _install_variant(svc: LlamaSwapService, name: str, version: str = "v1") -> Path:
-    """Lay down a fake install for the named variant, return the binary path."""
+def _install_variant(svc: LlamaSwapService, name: str, version: str | None = None) -> str:
+    """Record the named variant as installed; return the artefact ref.
+
+    The framework-managed llama-server records are container images
+    now, so "installed" means the image was pulled and its tag
+    recorded.
+    """
     for installable in svc.installs():
         if installable.name == name:
-            layout = installable._layout  # type: ignore[attr-defined]  # noqa: SLF001
-            install_root = layout.installs_root / version
-            install_root.mkdir(parents=True)
-            binary = install_root / "llama-server"
-            binary.write_text("#!/bin/sh\nexit 0\n")
-            binary.chmod(0o755)
-            layout.set_current_symlink(version)
-            return binary
+            record = next(
+                item
+                for item in svc.installable_records()
+                if item.name == name and isinstance(item, DockerImageRecord)
+            )
+            tag = version or record.default_tag
+            selection = installable._selection_path  # type: ignore[attr-defined]  # noqa: SLF001
+            selection.parent.mkdir(parents=True, exist_ok=True)
+            selection.write_text(tag)
+            return f"{record.image}:{tag}"
     raise KeyError(name)
+
+
+def _release_record(name: str, repo: str, asset_pattern: str) -> dict:
+    """A user record that keeps the host binary: an override of a seed."""
+    return {
+        "kind": "github_release",
+        "name": name,
+        "engine": "llama-server",
+        "repo": repo,
+        "asset_pattern": asset_pattern,
+        "binary_name": "llama-server",
+    }
 
 
 def _variant_for_name(svc: LlamaSwapService, name: str):
@@ -475,14 +513,17 @@ def _variant_for_name(svc: LlamaSwapService, name: str):
 
 def test_variant_resolution_explicit_installed(tmp_path: Path) -> None:
     svc = LlamaSwapService(service_ctx(tmp_path, options={"llama_server_variant": "cuda"}))
-    binary = _install_variant(svc, "llama-server-cuda")
-    assert svc._default_llama_server_binary() == str(binary)  # noqa: SLF001
+    ref = _install_variant(svc, "llama-server-cuda")
+    artefact = svc._default_llama_server_artefact()  # noqa: SLF001
+    assert artefact is not None
+    assert artefact.ref == ref
+    assert artefact.deployment == Deployment.CONTAINER
 
 
 def test_variant_resolution_explicit_missing_returns_none(tmp_path: Path) -> None:
     svc = LlamaSwapService(service_ctx(tmp_path, options={"llama_server_variant": "cuda"}))
-    # No install laid down.
-    assert svc._default_llama_server_binary() is None  # noqa: SLF001
+    # No image pulled.
+    assert svc._default_llama_server_artefact() is None  # noqa: SLF001
 
 
 def test_variant_resolution_default_is_auto() -> None:
@@ -495,36 +536,42 @@ def test_variant_resolution_default_is_auto() -> None:
 def test_variant_resolution_unset_returns_none(tmp_path: Path) -> None:
     """Explicit ``None`` → cascade falls back to legacy fallback."""
     svc = LlamaSwapService(service_ctx(tmp_path, options={"llama_server_variant": None}))
-    assert svc._default_llama_server_binary() is None  # noqa: SLF001
+    assert svc._default_llama_server_artefact() is None  # noqa: SLF001
 
 
 def test_variant_resolution_auto_picks_cuda_when_nvidia(tmp_path: Path) -> None:
     svc = LlamaSwapService(_auto_ctx(tmp_path, vendor="nvidia"))
-    binary = _install_variant(svc, "llama-server-cuda")
-    assert svc._default_llama_server_binary() == str(binary)  # noqa: SLF001
+    ref = _install_variant(svc, "llama-server-cuda")
+    artefact = svc._default_llama_server_artefact()  # noqa: SLF001
+    assert artefact is not None
+    assert artefact.ref == ref
 
 
 def test_variant_resolution_auto_picks_vulkan_when_amd(tmp_path: Path) -> None:
-    """AMD device detected → smart pick returns AMD 0 → vulkan binary."""
+    """AMD device detected → smart pick returns AMD 0 → the vulkan image."""
     svc = LlamaSwapService(_auto_ctx(tmp_path, vendor="amd"))
-    binary = _install_variant(svc, "llama-server-vulkan")
-    assert svc._default_llama_server_binary() == str(binary)  # noqa: SLF001
+    ref = _install_variant(svc, "llama-server-vulkan")
+    artefact = svc._default_llama_server_artefact()  # noqa: SLF001
+    assert artefact is not None
+    assert artefact.ref == ref
 
 
 def test_variant_resolution_auto_falls_back_to_cpu(tmp_path: Path) -> None:
-    """No devices detected → smart pick is CpuDevice → cpu binary."""
+    """No devices detected → smart pick is CpuDevice → the cpu image."""
     svc = LlamaSwapService(_auto_ctx(tmp_path, vendor=None))
-    binary = _install_variant(svc, "llama-server-cpu")
-    assert svc._default_llama_server_binary() == str(binary)  # noqa: SLF001
+    ref = _install_variant(svc, "llama-server-cpu")
+    artefact = svc._default_llama_server_artefact()  # noqa: SLF001
+    assert artefact is not None
+    assert artefact.ref == ref
 
 
 def test_variant_resolution_auto_fails_loud_when_required_binary_missing(
     tmp_path: Path,
 ) -> None:
-    """Smart pick demands a binary that isn't installed → fail loud."""
+    """Smart pick demands an image that isn't pulled → fail loud."""
     svc = LlamaSwapService(_auto_ctx(tmp_path, vendor=None))
     with pytest.raises(RuntimeError, match="requires llama-server-cpu"):
-        svc._default_llama_server_binary()  # noqa: SLF001
+        svc._default_llama_server_artefact()  # noqa: SLF001
 
 
 def _auto_ctx(tmp_path: Path, *, vendor: str | None):
@@ -637,15 +684,17 @@ def _devices_ctx(tmp_path: Path, *, devices):
 
 
 def test_default_device_none_uses_smart_pick(tmp_path: Path) -> None:
-    """default_device=None → smart auto-pick (NVIDIA 0) → cuda binary forced."""
+    """default_device=None → smart auto-pick (NVIDIA 0) → the cuda image forced."""
     from genesis_worker.contracts.host import GpuDevice
 
     nvidia = GpuDevice(vendor="nvidia", index=0, label="RTX 2060")
     svc = LlamaSwapService(_devices_ctx(tmp_path, devices=(nvidia,)))
-    binary = _install_variant(svc, "llama-server-cuda")
+    ref = _install_variant(svc, "llama-server-cuda")
     # The smart pick (NVIDIA 0) drives the variant selection.
     assert svc.effective_default_device == nvidia
-    assert svc._default_llama_server_binary() == str(binary)  # noqa: SLF001
+    artefact = svc._default_llama_server_artefact()  # noqa: SLF001
+    assert artefact is not None
+    assert artefact.ref == ref
 
 
 def test_default_device_nvidia_forces_cuda(tmp_path: Path) -> None:
@@ -654,8 +703,10 @@ def test_default_device_nvidia_forces_cuda(tmp_path: Path) -> None:
     nvidia = GpuDevice(vendor="nvidia", index=0, label="RTX 2060")
     svc = LlamaSwapService(_devices_ctx(tmp_path, devices=(nvidia,)))
     svc.set_default_device(nvidia)
-    binary = _install_variant(svc, "llama-server-cuda")
-    assert svc._default_llama_server_binary() == str(binary)  # noqa: SLF001
+    ref = _install_variant(svc, "llama-server-cuda")
+    artefact = svc._default_llama_server_artefact()  # noqa: SLF001
+    assert artefact is not None
+    assert artefact.ref == ref
 
 
 def test_default_device_intel_forces_vulkan(tmp_path: Path) -> None:
@@ -664,8 +715,10 @@ def test_default_device_intel_forces_vulkan(tmp_path: Path) -> None:
     intel = GpuDevice(vendor="intel", index=0, label="Vulkan device 0")
     svc = LlamaSwapService(_devices_ctx(tmp_path, devices=(intel,)))
     svc.set_default_device(intel)
-    binary = _install_variant(svc, "llama-server-vulkan")
-    assert svc._default_llama_server_binary() == str(binary)  # noqa: SLF001
+    ref = _install_variant(svc, "llama-server-vulkan")
+    artefact = svc._default_llama_server_artefact()  # noqa: SLF001
+    assert artefact is not None
+    assert artefact.ref == ref
 
 
 def test_default_device_amd_forces_vulkan(tmp_path: Path) -> None:
@@ -674,8 +727,10 @@ def test_default_device_amd_forces_vulkan(tmp_path: Path) -> None:
     amd = GpuDevice(vendor="amd", index=0, label="Vulkan device 0")
     svc = LlamaSwapService(_devices_ctx(tmp_path, devices=(amd,)))
     svc.set_default_device(amd)
-    binary = _install_variant(svc, "llama-server-vulkan")
-    assert svc._default_llama_server_binary() == str(binary)  # noqa: SLF001
+    ref = _install_variant(svc, "llama-server-vulkan")
+    artefact = svc._default_llama_server_artefact()  # noqa: SLF001
+    assert artefact is not None
+    assert artefact.ref == ref
 
 
 def test_default_device_fails_loud_when_binary_missing(tmp_path: Path) -> None:
@@ -685,10 +740,10 @@ def test_default_device_fails_loud_when_binary_missing(tmp_path: Path) -> None:
     nvidia = GpuDevice(vendor="nvidia", index=0, label="RTX 2060")
     svc = LlamaSwapService(_devices_ctx(tmp_path, devices=(nvidia,)))
     svc.set_default_device(nvidia)
-    # Only CPU installed — cuda is required by default_device=nvidia.
+    # Only the cpu image is pulled — cuda is required by default_device=nvidia.
     _install_variant(svc, "llama-server-cpu")
     with pytest.raises(RuntimeError, match="requires llama-server-cuda"):
-        svc._default_llama_server_binary()  # noqa: SLF001
+        svc._default_llama_server_artefact()  # noqa: SLF001
 
 
 def test_default_device_cpu_is_explicit_fallback(tmp_path: Path) -> None:
@@ -698,8 +753,10 @@ def test_default_device_cpu_is_explicit_fallback(tmp_path: Path) -> None:
 
     svc = LlamaSwapService(_devices_ctx(tmp_path, devices=()))
     assert isinstance(svc.effective_default_device, CpuDevice)
-    cpu_binary = _install_variant(svc, "llama-server-cpu")
-    assert svc._default_llama_server_binary() == str(cpu_binary)  # noqa: SLF001
+    ref = _install_variant(svc, "llama-server-cpu")
+    artefact = svc._default_llama_server_artefact()  # noqa: SLF001
+    assert artefact is not None
+    assert artefact.ref == ref
     # Smart pick is the CpuDevice singleton.
     assert smart_default_compute_device(()) == CpuDevice()
 
@@ -824,29 +881,29 @@ def test_effective_default_device_returns_cpu_when_no_devices(tmp_path: Path) ->
 
 
 def test_smart_default_drives_variant_when_no_persisted_device(tmp_path: Path) -> None:
-    """No explicit default_device but AMD in host snapshot → vulkan binary chosen."""
+    """No explicit default_device but AMD in host snapshot → the vulkan image is chosen."""
     from genesis_worker.contracts.host import GpuDevice
 
     amd = GpuDevice(vendor="amd", index=0, label="Radeon")
     svc = LlamaSwapService(_devices_ctx(tmp_path, devices=(amd,)))
     assert svc.default_device is None
-    # Smart pick (AMD 0) forces variant=vulkan; cpu is also installed
-    # but vulkan wins because it matches the smart-picked vendor.
-    vk = _install_variant(svc, "llama-server-vulkan")
-    cpu = _install_variant(svc, "llama-server-cpu")
-    assert svc._default_llama_server_binary() == str(vk)  # noqa: SLF001
-    # Sanity: CPU is installed but the smart pick wins.
-    assert svc._variant_binary("llama-server-cpu") == str(cpu)  # noqa: SLF001
+    # Smart pick (AMD 0) forces variant=vulkan; the cpu image is also
+    # installed but vulkan wins because it matches the smart-picked vendor.
+    vulkan = _install_variant(svc, "llama-server-vulkan")
+    _install_variant(svc, "llama-server-cpu")
+    artefact = svc._default_llama_server_artefact()  # noqa: SLF001
+    assert artefact is not None
+    assert artefact.ref == vulkan
 
 
-def test_evaluate_model_config_uses_framework_binary_for_qwen_recipe(
+def test_evaluate_model_config_uses_the_framework_engine_for_qwen_recipe(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """A qwen3.6 entry evaluates to the framework-managed binary, not the legacy path."""
+    """A qwen3.6 entry evaluates to the framework-managed engine, not the legacy path."""
     from genesis_worker.contracts.catalog import Catalog, ModelEntry, ModelPiece
 
     svc = LlamaSwapService(service_ctx(tmp_path, options={"llama_server_variant": "cuda"}))
-    binary = _install_variant(svc, "llama-server-cuda")
+    ref = _install_variant(svc, "llama-server-cuda")
 
     catalog = Catalog(
         root=str(tmp_path),
@@ -875,7 +932,11 @@ def test_evaluate_model_config_uses_framework_binary_for_qwen_recipe(
     # Entry ID from piece filename: "qwen3-6-gguf.gguf" → "qwen3-6-gguf"
     # qwen3.6 has multiple recipes (thinking + instruct), so the entry ID gets a suffix.
     assert "qwen3-6-gguf-thinking" in configs
-    assert configs["qwen3-6-gguf-thinking"].knobs["binary"] == str(binary)
+    config = configs["qwen3-6-gguf-thinking"]
+    # The container deployment: no binary knob, a docker run of the image.
+    assert "binary" not in config.knobs
+    assert config.cmd.startswith("docker run --init --rm")
+    assert ref in config.cmd
 
 
 def test_evaluate_model_config_falls_back_to_legacy_when_no_variant(
@@ -937,49 +998,56 @@ def test_installs_returns_five_entries_duplicate(tmp_path: Path) -> None:
     }
 
 
-def test_upstream_llama_cpu_asset_matches_real_naming() -> None:
-    """Upstream CPU assets use ``bin-ubuntu-x64.tar.gz``."""
+def test_upstream_llama_cpu_tag_pattern_matches_real_naming() -> None:
+    """The cpu image offers the floating ``server`` tag and the pinned builds."""
     from genesis_worker.services.llama_swap.installables import load_seed_records
-    from genesis_worker.utils.installables import GithubReleaseRecord, match_asset
+    from genesis_worker.utils.installables import DockerImageRecord
 
-    pattern = next(
-        record.asset_pattern
-        for record in load_seed_records()
-        if isinstance(record, GithubReleaseRecord) and record.name == "llama-server-cpu"
+    record = next(
+        item
+        for item in load_seed_records()
+        if isinstance(item, DockerImageRecord) and item.name == "llama-server-cpu"
     )
-    assert match_asset({"name": "llama-b10375-bin-ubuntu-x64.tar.gz"}, pattern) is True
-    for name in (
-        "llama-b10375-bin-ubuntu-vulkan-x64.tar.gz",
-        "llama-b10375-bin-ubuntu-arm64.tar.gz",
-        "llama-b10375-bin-ubuntu-sycl-fp16-x64.tar.gz",
-    ):
-        assert match_asset({"name": name}, pattern) is False, name
+    assert record.default_tag == "server"
+    assert record.tag_pattern == "server,server-b[0-9]*"
 
 
-def test_upstream_llama_vulkan_asset_matches_real_naming() -> None:
-    """Upstream Vulkan assets use ``bin-ubuntu-vulkan-x64.tar.gz``."""
+def test_upstream_llama_vulkan_tag_pattern_matches_real_naming() -> None:
+    """The vulkan image offers the ``server-vulkan`` family."""
     from genesis_worker.services.llama_swap.installables import load_seed_records
-    from genesis_worker.utils.installables import GithubReleaseRecord, match_asset
+    from genesis_worker.utils.installables import DockerImageRecord
 
-    pattern = next(
-        record.asset_pattern
-        for record in load_seed_records()
-        if isinstance(record, GithubReleaseRecord) and record.name == "llama-server-vulkan"
+    record = next(
+        item
+        for item in load_seed_records()
+        if isinstance(item, DockerImageRecord) and item.name == "llama-server-vulkan"
     )
-    assert match_asset({"name": "llama-b10375-bin-ubuntu-vulkan-x64.tar.gz"}, pattern) is True
-    for name in (
-        "llama-b10375-bin-ubuntu-x64.tar.gz",
-        "llama-b10375-bin-ubuntu-arm64.tar.gz",
-        "llama-b10375-bin-ubuntu-sycl-x64.tar.gz",
-    ):
-        assert match_asset({"name": name}, pattern) is False, name
+    assert record.default_tag == "server-vulkan"
+    assert record.tag_pattern == "server-vulkan*"
 
 
 def test_llama_server_cpu_binary_path_resolves_legacy_layout(tmp_path: Path) -> None:
-    """Upstream tarballs usually put ``llama-server`` at archive root."""
+    """Upstream tarballs usually put ``llama-server`` at archive root.
+
+    The seed record is the official image now; an operator's override
+    keeps the host binary, and the layout still resolves.
+    """
     from genesis_worker.utils.installables import GithubReleaseInstall
 
-    svc = LlamaSwapService(service_ctx(tmp_path))
+    svc = LlamaSwapService(
+        service_ctx(
+            tmp_path,
+            options={
+                "installables": [
+                    _release_record(
+                        "llama-server-cpu",
+                        "ggml-org/llama.cpp",
+                        "llama-*-bin-ubuntu-x64.tar.gz",
+                    )
+                ]
+            },
+        )
+    )
     installable = next(i for i in svc.installs() if i.name == "llama-server-cpu")
     assert isinstance(installable, GithubReleaseInstall)
 

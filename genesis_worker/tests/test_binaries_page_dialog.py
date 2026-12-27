@@ -112,6 +112,8 @@ def test_docker_kind_shows_a_worked_example(tmp_path: Path) -> None:
     assert set(fields) == {
         "Name",
         "Label (optional)",
+        "Variant key (optional)",
+        "Backend",
         "Image",
         "Tag pattern (glob, optional)",
         "Default tag",
@@ -131,9 +133,9 @@ def test_edit_button_prefills_the_dialog_and_renames_submit(tmp_path: Path) -> N
 
     fields = _dialog_fields(at)
     assert fields["Name"].value == "llama-server-cuda"
-    assert fields["GitHub repository URL"].value == (
-        "https://github.com/genesis-scaffolding/llama.cpp-cuda"
-    )
+    # The seed record is the official image now.
+    assert fields["Image"].value == "ghcr.io/ggml-org/llama.cpp"
+    assert fields["Default tag"].value == "server-cuda"
     assert fields["Variant key (optional)"].value == "cuda"
     assert _button(at, "Edit", key_prefix="FormSubmitter") is not None
 
@@ -145,3 +147,6 @@ def test_edit_button_prefills_the_dialog_and_renames_submit(tmp_path: Path) -> N
     worker = at.session_state["worker"]
     records = {record.name: record for record in worker.service("llama_swap").installable_records()}
     assert records["llama-server-cuda"].label == "my cuda build"
+    # The selection key and the accelerator affinity survive the edit.
+    assert records["llama-server-cuda"].variant == "cuda"
+    assert records["llama-server-cuda"].backend == "cuda"
