@@ -62,6 +62,10 @@ class EngineOption:
     model_kinds: tuple[str, ...] = ()
     identity: EngineIdentity | None = None
     order: int = 0
+    # How the option runs: a host binary or a container. Derived from the
+    # record's acquisition kind, so it is known even when the artefact is
+    # not installed — the UI shows the deployment next to every option.
+    deployment: Deployment | None = None
 
 
 @dataclass(frozen=True)

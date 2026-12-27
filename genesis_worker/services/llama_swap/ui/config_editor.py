@@ -98,8 +98,9 @@ def _engine_label(cfg: EvaluatedConfig) -> str:
     option = selection.option if selection is not None else None
     if option is None:
         return "legacy binary"
-    identity = option.identity
-    deployment = identity.deployment.value if identity is not None else "not installed"
+    deployment = option.deployment.value if option.deployment is not None else "unknown"
+    if option.identity is None:
+        return f"{option.key or option.name} ({deployment}, not installed)"
     return f"{option.key or option.name} ({deployment})"
 
 
@@ -220,10 +221,21 @@ def _render_override_form(
         # --- Engine ---
         # The engine option that serves this model. The choice is
         # honoured even when it does not match the host's accelerator.
-        engine_options = svc.engine_options()
+        # Only the options that serve this model's kind are offered: the
+        # cascade rejects an override that names one that does not.
+        kind = cfg.model_kind.value
+        engine_options = [option for option in svc.engine_options() if kind in option.model_kinds]
         engine_keys = [option.key for option in engine_options if option.key]
         engine_labels = ["(use cascade)", *engine_keys]
         current_engine = current_overrides.get("engine")
+        if (
+            isinstance(current_engine, str)
+            and current_engine
+            and current_engine not in engine_labels
+        ):
+            # An override naming an option that does not serve this kind:
+            # keep it visible so the operator can see it and clear it.
+            engine_labels.append(current_engine)
         engine_index = (
             engine_labels.index(current_engine)
             if isinstance(current_engine, str) and current_engine in engine_labels
@@ -287,10 +299,9 @@ for deprecation in svc.option_deprecations:
 regen_key = "regen-config-editor"
 ready = svc.is_ready_to_serve()
 if not ready:
-    hint = svc.engine_install_hint() if svc.llama_server_variant is not None else None
     st.warning(
-        hint
-        or "No llama-server binary is available. Install a variant via the "
+        svc.engine_install_hint()
+        or "No llama-server engine is available. Install an engine option via the "
         "Binaries page or set the legacy fallback to a valid path."
     )
 if svc.radiance_image_ref() is None:

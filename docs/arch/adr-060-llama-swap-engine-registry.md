@@ -475,3 +475,23 @@ the toolkit-side prerequisite.
   not one field per engine. The config editor renders the effective
   configuration from the module's spec, and the pi exporter reads the
   module's `agent_export()`.
+
+**Phase 6 (the UI) settled three points of §5.**
+
+- The service-level choice is written per model kind: the option slice
+  `service_engine_keys` maps a kind to the wanted selection key, and the
+  Status page offers one dropdown per kind. For the GGUF kind the legacy
+  `llama_server_variant` setting *is* that kind's choice; the write path
+  keeps the two in step, so they cannot disagree about which option
+  serves the GGUF models.
+- The dropdown lists the options that carry a selection key — an option
+  without one cannot be named — and "auto". Each entry reads: the key, the
+  engine type, the deployment and the accelerator the option wants. The
+  deployment is derived from the record's acquisition kind, so it is known
+  even when the artefact is not installed; the install state is shown on
+  the resolved line below the dropdown, not in the entry, so the entry
+  stays stable when the operator pulls or uninstalls an image.
+- The pre-registry path — the operator's own hand-built llama-server — is
+  no longer a dropdown entry. It stays reachable through the option slice
+  and the environment; when it is active the Status page says so, and the
+  operator leaves it by choosing an option (or "auto").

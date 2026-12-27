@@ -90,6 +90,7 @@ def test_add_button_opens_a_guided_form(tmp_path: Path) -> None:
         "Name",
         "Label (optional)",
         "Variant key (optional)",
+        "Engine type",
         "Asset pattern (glob)",
         "Kind",
         "Backend",
@@ -113,6 +114,7 @@ def test_docker_kind_shows_a_worked_example(tmp_path: Path) -> None:
         "Name",
         "Label (optional)",
         "Variant key (optional)",
+        "Engine type",
         "Backend",
         "Image",
         "Tag pattern (glob, optional)",
@@ -124,6 +126,66 @@ def test_docker_kind_shows_a_worked_example(tmp_path: Path) -> None:
 
     examples = [info.value for info in at.info]
     assert any("ghcr.io/ggml-org/llama.cpp" in text for text in examples), examples
+
+
+def test_the_tag_pattern_help_names_the_comma_separated_list(tmp_path: Path) -> None:
+    """A record may offer several tag globs; the help says so."""
+    at = _open_page(tmp_path)
+    _button(at, "Add installable").click().run()
+    at.selectbox[0].select("docker_image").run()
+
+    help_text = str(_dialog_fields(at)["Tag pattern (glob, optional)"].help)
+    assert "comma-separated" in help_text, help_text
+
+
+def test_the_engine_type_field_offers_the_registry_types(tmp_path: Path) -> None:
+    """The record form names the engine types the registry knows."""
+    at = _open_page(tmp_path)
+    _button(at, "Add installable").click().run()
+    assert not at.error, [e.value for e in at.error]
+
+    field = _dialog_fields(at)["Engine type"]
+    options = list(field.options)
+    assert "llama-server" in options
+    assert "radiance" in options
+    # The proxy is an installable, not an engine option.
+    assert "(not an engine)" in options
+
+
+def test_the_engine_type_is_saved_on_the_record(tmp_path: Path) -> None:
+    at = _open_page(tmp_path)
+    _button(at, "Add installable").click().run()
+    at.selectbox[0].select("docker_image").run()
+
+    fields = _dialog_fields(at)
+    fields["Name"].set_value("my-engine-image")
+    fields["Image"].set_value("ghcr.io/ggml-org/llama.cpp")
+    fields["Engine type"].select("llama-server")
+    at.run()
+    _button(at, "Add", key_prefix="FormSubmitter").click().run()
+    assert not at.error, [e.value for e in at.error]
+
+    worker = at.session_state["worker"]
+    records = {record.name: record for record in worker.service("llama_swap").installable_records()}
+    assert records["my-engine-image"].engine == "llama-server"
+
+
+def test_the_engine_type_prefills_on_edit_and_clears(tmp_path: Path) -> None:
+    at = _open_page(tmp_path)
+    _button(at, "Edit", key_prefix="installable-edit-llama-server-cuda").click().run()
+    assert not at.error, [e.value for e in at.error]
+
+    fields = _dialog_fields(at)
+    assert fields["Engine type"].value == "llama-server"
+
+    fields["Engine type"].select("(not an engine)")
+    at.run()
+    _button(at, "Edit", key_prefix="FormSubmitter").click().run()
+    assert not at.error, [e.value for e in at.error]
+
+    worker = at.session_state["worker"]
+    records = {record.name: record for record in worker.service("llama_swap").installable_records()}
+    assert records["llama-server-cuda"].engine is None
 
 
 def test_edit_button_prefills_the_dialog_and_renames_submit(tmp_path: Path) -> None:

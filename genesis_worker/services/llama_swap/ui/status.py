@@ -8,6 +8,11 @@ import streamlit as st
 
 from genesis_worker.contracts import InstallState
 from genesis_worker.contracts.host import ComputeDevice, CpuDevice, GpuDevice
+from genesis_worker.services.llama_swap.engines.base import Deployment, EngineOption, ModelKind
+from genesis_worker.services.llama_swap.engines.selection import (
+    EngineSelection,
+    select_engine_option,
+)
 from genesis_worker.services.llama_swap.generate_config import DEFAULT_HARDCODED_FLAGS
 from genesis_worker.utils.ui._nav import switch_to
 from genesis_worker.utils.ui._service_controls import render_service_controls
@@ -81,8 +86,8 @@ with st.container(border=True):
         ready = svc.is_ready_to_serve()
         if not ready:
             st.warning(
-                "No llama-server engine available. Install a variant via the "
-                "Binaries page or set the legacy fallback to a valid path."
+                "No llama-server engine is available yet, so the config cannot be "
+                "generated. The Engine section below says what to install."
             )
         if st.button("↻ Regenerate config", key="status-regen", disabled=not ready):
             ok = worker.regenerate_service_config(SERVICE_NAME)
@@ -98,45 +103,197 @@ with st.container(border=True):
             switch_to(config_editor)
 
 
-# --- Variant ---------------------------------------------------------------
-# Per-machine setting: which framework-managed llama-server binary the
-# config generator uses as the default. ``(legacy)`` keeps the existing
-# ``default_binary_rel`` fallback; ``auto`` runs ``nvidia-smi`` and picks
-# cuda → vulkan → cpu. The change takes effect immediately; the next
-# config regen uses the new resolution.
-def _on_variant_change() -> None:
-    new = st.session_state["status-variant"]
-    svc.set_llama_server_variant(None if new == "(legacy)" else new)
+# --- Engine ---------------------------------------------------------------
+# The service-level engine choice, one per model kind (ADR-060): "for
+# GGUF models I want the CUDA build", "for radiance models I want
+# radiance". The kinds do not share accelerators, so one global choice
+# cannot serve them both.
+#
+# Each kind gets its own dropdown, listing the engine options that
+# serve it — the selection key, the engine type, the deployment (host
+# binary or container) and the accelerator the option wants — plus
+# "auto", which leaves the choice to the cascade: the hardware affinity
+# picks the option and the page says why.
+AUTO = "auto"
+
+_KIND_NAMES = {"gguf": "GGUF", "rad": "radiance"}
+
+# Why the cascade landed on the option it did.
+_WHY = {
+    "override": "the per-model override chose it",
+    "recipe": "the recipe's engine tag narrowed the candidates",
+    "service": "the service-level choice for this model kind",
+    "default": "the hardware affinity chose it",
+}
+
+
+def _option_label(option: EngineOption) -> str:
+    """The dropdown entry: key, engine type, deployment, backend.
+
+    The label is stable: it does not carry the install state, so the
+    dropdown's value survives a pull or an uninstall.
+    """
+    deployment = option.deployment.value if option.deployment is not None else "unknown"
+    return (
+        f"{option.key or option.name} — {option.engine_type} · {deployment}"
+        f" · {option.backend or 'any'}"
+    )
+
+
+def _key_for_label(label: str) -> str | None:
+    """The selection key the dropdown entry names."""
+    for option in svc.engine_options():
+        if option.key and _option_label(option) == label:
+            return option.key
+    return None
+
+
+def _options_by_kind() -> dict[str, list[EngineOption]]:
+    """The engine options, grouped by the model kinds they serve."""
+    grouped: dict[str, list[EngineOption]] = {}
+    for option in svc.engine_options():
+        for kind in option.model_kinds:
+            grouped.setdefault(kind, []).append(option)
+    return grouped
+
+
+def _why(selection: EngineSelection) -> str:
+    """One line: where the choice came from."""
+    return _WHY.get(selection.source, selection.source)
+
+
+def _container_gpu_warning(option: EngineOption | None) -> str | None:
+    """The warning when a container engine needs a GPU the host cannot give it.
+
+    A CUDA container without the NVIDIA Container Toolkit starts and runs
+    on the CPU: it does not fail, it silently degrades. The host snapshot
+    says whether the daemon can hand a GPU to a container (the legacy
+    ``nvidia`` runtime or the CDI specs).
+    """
+    if option is None or option.deployment != Deployment.CONTAINER:
+        return None
+    hardware = svc.host_info.hardware
+    if option.backend == "cuda" and not (hardware.nvidia_runtime or hardware.nvidia_cdi):
+        return (
+            "The CUDA engine runs as a container, and this host's Docker daemon "
+            "exposes no NVIDIA GPU to containers — the NVIDIA Container Toolkit is "
+            "missing. The container will start and run on the CPU."
+        )
+    return None
+
+
+def _persist_engine_choice(kind: str, key: str | None) -> None:
+    """Persist the engine choice in the service's override sidecar."""
+    values = dict(worker.read_service_overrides(SERVICE_NAME))
+    values["service_engine_keys"] = dict(svc.service_engine_keys())
+    if kind == ModelKind.GGUF.value:
+        values["llama_server_variant"] = "auto" if key is None else key
+    worker.write_service_overrides(SERVICE_NAME, values)
+
+
+def _on_engine_change(kind: str) -> None:
+    """Apply the operator's engine choice for one model kind."""
+    choice = st.session_state[f"status-engine-{kind}"]
+    key = None if choice == AUTO else _key_for_label(choice)
+    if key is None and choice != AUTO:
+        st.error(f"The engine choice {choice!r} names no available option.")
+        return
+    try:
+        svc.set_service_engine_key(kind, key)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    _persist_engine_choice(kind, key)
+    try:
+        worker.regenerate_service_config(SERVICE_NAME)
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        st.warning(f"The config was not regenerated: {exc}")
 
 
 with st.container(border=True):
-    st.subheader("Variant")
-    option_labels = ["(legacy)", "auto", *svc.variant_keys()]
-    configured = svc.llama_server_variant or "(legacy)"
-    if configured in option_labels:
-        current = configured
-    else:
-        current = "auto"
-        svc.set_llama_server_variant("auto")
-        st.warning(
-            f"Saved variant {configured!r} is no longer available; using auto until you choose another."
-        )
-    choice = st.selectbox(
-        "llama-server variant",
-        option_labels,
-        index=option_labels.index(current),
-        key="status-variant",
-        on_change=_on_variant_change,
+    st.subheader("Engine")
+    st.caption(
+        "Which engine option serves each kind of model — one choice per kind. "
+        "An entry reads: the selection key, the engine type, the deployment "
+        "(host binary or container), the accelerator it wants. "
+        "'auto' leaves the choice to the hardware affinity. A recipe's engine "
+        "tag or a per-model override still decides the option for a given model."
     )
-    resolved = svc.effective_llama_server_artefact()
-    if resolved is not None:
-        st.success(f"Resolved: `{resolved.ref}` ({resolved.deployment})")
-    else:
-        legacy = svc._options.default_binary_rel
-        if legacy:
-            st.warning(f"No variant matched. Falling back to legacy: `{legacy}`")
+    grouped = _options_by_kind()
+    if not grouped:
+        st.info("No engine option is enabled. Add one on the Binaries page.")
+    for kind, kind_options in sorted(grouped.items()):
+        kind_name = _KIND_NAMES.get(kind, kind.upper())
+        # Only the options that carry a selection key can be chosen: the
+        # service-level choice names a key.
+        selectable = [option for option in kind_options if option.key]
+        labels = [AUTO, *(_option_label(option) for option in selectable)]
+
+        current_key = svc.service_engine_key(kind)
+        index = 0
+        if current_key is not None:
+            index = next(
+                (
+                    position
+                    for position, option in enumerate(selectable, start=1)
+                    if option.key == current_key
+                ),
+                0,
+            )
+        if current_key is not None and index == 0:
+            st.warning(
+                f"The saved engine choice {current_key!r} names no available option; "
+                "the cascade decides until you choose another."
+            )
+
+        st.selectbox(
+            f"Engine for {kind_name} models",
+            labels,
+            index=index,
+            key=f"status-engine-{kind}",
+            on_change=_on_engine_change,
+            args=(kind,),
+            help=(
+                "The engine option that serves these models. "
+                "'auto' lets the hardware affinity pick, and the resolved engine below says why."
+            ),
+        )
+
+        legacy_active = kind == ModelKind.GGUF.value and svc.llama_server_variant is None
+        if legacy_active:
+            st.info(
+                "Your own llama-server build serves these models (the legacy path). "
+                "Choose an engine option — or 'auto' — to switch to the managed engines."
+            )
+            continue
+
+        selection = select_engine_option(
+            model_kind=kind,
+            options=svc.engine_options(),
+            device=svc.effective_default_device,
+            override_key=None,
+            recipe_type=None,
+            service_keys=svc.service_engine_keys(),
+        )
+        option = selection.option
+        if option is None:
+            st.warning(selection.error or f"No engine option serves {kind_name} models.")
+            continue
+        if selection.error:
+            st.warning(selection.error)
+        deployment = option.deployment.value if option.deployment is not None else "unknown"
+        where = f"`{option.key or option.name}` ({option.engine_type}, {deployment})"
+        identity = option.identity
+        if identity is not None:
+            st.success(f"Resolved: {where} → `{identity.ref}`")
         else:
-            st.error("No llama-server engine available. Install a variant via the Binaries page.")
+            st.warning(f"Resolved: {where} — not installed")
+        st.caption(f"Why: {_why(selection)}.")
+        for warning in selection.warnings:
+            st.warning(warning)
+        gpu_warning = _container_gpu_warning(option)
+        if gpu_warning:
+            st.warning(gpu_warning)
 
 
 # --- Default device --------------------------------------------------------

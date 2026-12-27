@@ -37,7 +37,7 @@ from .engines import (
     engine_acquisition_kinds,
     engine_module,
 )
-from .engines.base import EngineIdentity, EngineOption, ModelKind
+from .engines.base import Deployment, EngineIdentity, EngineOption, ModelKind
 from .engines.radiance import RADIANCE_INSTALLABLE_NAME
 from .engines.selection import select_engine_option
 from .export_pi_config import build_provider_from_configs, write_models_json
@@ -189,6 +189,7 @@ class LlamaSwapService(InferenceService):
                     model_kinds=module.model_kinds,
                     identity=module.resolve_identity(record, installable),
                     order=order,
+                    deployment=_deployment_for(record),
                 )
             )
         return tuple(options)
@@ -241,9 +242,13 @@ class LlamaSwapService(InferenceService):
             device=self.effective_default_device,
             override_key=None,
             recipe_type=None,
-            service_keys={},
+            service_keys=self._service_engine_keys(),
         )
-        return selection.error
+        if selection.error is None:
+            return None
+        if selection.option is not None:
+            return selection.error
+        return "add an engine option for GGUF models via the Binaries page"
 
     def set_installable_records(self, user_records: list[InstallableRecord]) -> None:
         """Replace the in-memory user records and rebuild the installables."""
@@ -337,6 +342,56 @@ class LlamaSwapService(InferenceService):
                 f"unknown variant {variant!r}; expected auto, a record variant, or None"
             )
         self._options.llama_server_variant = variant
+
+    # --- the service-level engine choice, per model kind ------------------
+    # "For GGUF models I want the CUDA build", "for radiance models I
+    # want radiance". One choice per kind, not one global choice
+    # (ADR-060): the engine a kind needs is a property of the kind, and
+    # the kinds do not share accelerators.
+
+    def service_engine_keys(self) -> dict[str, str]:
+        """The effective service-level engine choice, per model kind.
+
+        The legacy ``llama_server_variant`` setting is the GGUF kind's
+        choice when the per-kind map does not name one.
+        """
+        return self._service_engine_keys()
+
+    def service_engine_key(self, kind: str) -> str | None:
+        """The service-level engine choice for one model kind.
+
+        ``None`` means the cascade decides: the hardware affinity picks
+        the option.
+        """
+        return self._service_engine_keys().get(kind)
+
+    def set_service_engine_key(self, kind: str, key: str | None) -> None:
+        """UI write path: the service-level engine choice for one model kind.
+
+        ``None`` clears the choice and leaves the decision to the
+        cascade. The key must name an engine option that serves the
+        kind.
+
+        For the GGUF kind the legacy ``llama_server_variant`` setting is
+        that kind's choice, so the two are kept in step: they cannot
+        disagree about which option serves the GGUF models.
+        """
+        options = self.engine_options()
+        kinds = {model_kind for option in options for model_kind in option.model_kinds}
+        if kind not in kinds:
+            raise ValueError(
+                f"unknown model kind {kind!r}; known kinds: {', '.join(sorted(kinds))}"
+            )
+        keys = dict(self._options.service_engine_keys)
+        if key is None:
+            keys.pop(kind, None)
+        else:
+            if not any(option.key == key and kind in option.model_kinds for option in options):
+                raise ValueError(f"no engine option {key!r} serves {kind} models")
+            keys[kind] = key
+        self._options.service_engine_keys = keys
+        if kind == ModelKind.GGUF.value:
+            self._options.llama_server_variant = "auto" if key is None else key
 
     # --- default GPU -------------------------------------------------------
     # Per-machine override of the variant auto-resolve. When set, the
@@ -554,10 +609,14 @@ class LlamaSwapService(InferenceService):
 
         The legacy path (no variant setting) means the operator runs
         their own hand-built llama-server: the framework-managed
-        binaries are not in play, so they do not enter the cascade.
+        binaries are not in play, so they do not enter the cascade. An
+        explicit per-kind choice overrides that: the operator named an
+        option for the kind.
         """
         options = self.engine_options()
         if self.llama_server_variant is not None:
+            return options
+        if ModelKind.GGUF.value in self._options.service_engine_keys:
             return options
         return tuple(option for option in options if ModelKind.GGUF.value not in option.model_kinds)
 
@@ -902,6 +961,16 @@ class LlamaSwapService(InferenceService):
             UiPage("Recipes view", ":material/menu_book:", ui_dir / "recipes_view.py"),
             UiPage("Pi export", ":material/download:", ui_dir / "pi_export.py"),
         ]
+
+
+def _deployment_for(record: InstallableRecord) -> Deployment:
+    """How a record's artefact runs: the deployment follows the acquisition kind.
+
+    A ``docker_image`` record is a container, a ``github_release`` record
+    a host binary. The engine cannot acquire one way and run another, so
+    the deployment is derived rather than declared (ADR-060).
+    """
+    return Deployment.CONTAINER if isinstance(record, DockerImageRecord) else Deployment.BINARY
 
 
 def smart_default_compute_device(

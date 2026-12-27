@@ -7,6 +7,7 @@ from typing import Any
 import streamlit as st
 
 from genesis_worker.contracts import AcquireStateKind, AcquireView, InstallState
+from genesis_worker.services.llama_swap.engines import known_engine_types
 from genesis_worker.services.llama_swap.installables import (
     ensure_unique_installable_name,
     fork_slug,
@@ -44,9 +45,20 @@ _DIALOG_KEY = "binaries/installable-dialog"
 _KIND_GITHUB = "github_release"
 _KIND_DOCKER = "docker_image"
 
+# The engine type a record runs as. "(not an engine)" is the proxy: an
+# installable that is fetched and installed but is not an engine option.
+_NOT_AN_ENGINE = "(not an engine)"
+
 _KIND_HELP = (
     "Where the binaries come from: `github_release` installs a binary from the latest "
     "release of a GitHub repository, `docker_image` pulls a container image from a registry."
+)
+
+_ENGINE_HELP = (
+    "The engine this installable runs as. An installable with an engine type is an "
+    "engine option: the engine registry decides how it is run and the engine dropdown "
+    "on the Status page offers it. Choose '(not an engine)' for an installable that "
+    "is only installed, not run as an engine (the llama-swap proxy)."
 )
 
 _DOCKER_EXAMPLE = (
@@ -231,6 +243,7 @@ def _render_installable_form() -> None:
     image = ""
     tag_pattern = ""
     default_tag = "latest"
+    engine_choice = _NOT_AN_ENGINE
 
     with st.form(f"installable-form-{revision}"):
         name_key = f"installable-name-{revision}"
@@ -259,6 +272,23 @@ def _render_installable_form() -> None:
             key=variant_key,
             help="A short key for this build, e.g. `cuda`. It must be unique across "
             "installables and selects the engine from the command line.",
+        )
+
+        engine_options = [*known_engine_types(), _NOT_AN_ENGINE]
+        draft_engine = str(draft.get("engine") or "")
+        engine_index = (
+            engine_options.index(draft_engine)
+            if draft_engine in engine_options
+            else engine_options.index(_NOT_AN_ENGINE)
+        )
+        engine_key = f"installable-engine-{revision}"
+        _set_default(engine_key, engine_options[engine_index])
+        engine_choice = st.selectbox(
+            "Engine type",
+            engine_options,
+            index=engine_index,
+            key=engine_key,
+            help=_ENGINE_HELP,
         )
 
         if kind == _KIND_GITHUB:
@@ -292,7 +322,9 @@ def _render_installable_form() -> None:
                 "Tag pattern (glob, optional)",
                 key=tag_key,
                 help="Glob matched against the image tags in the registry, ignoring case, "
-                "e.g. `server-*`. Leave it empty to offer every tag.",
+                "e.g. `server-*`. Several globs can be listed, comma-separated — a tag "
+                "matching any of them is offered, e.g. `server,server-b[0-9]*`. "
+                "Leave it empty to offer every tag.",
             )
             default_tag_key = f"installable-default-tag-{revision}"
             _set_default(default_tag_key, str(draft.get("default_tag", "") or "latest"))
@@ -367,7 +399,7 @@ def _render_installable_form() -> None:
         "enabled": bool(draft.get("enabled", True)),
         "primary": bool(draft.get("primary", False)),
         "variant": clean_variant,
-        "engine": draft.get("engine") or None,
+        "engine": None if engine_choice == _NOT_AN_ENGINE else engine_choice,
     }
     lookup_warning: str | None = None
     try:
@@ -490,6 +522,7 @@ def _render_record_list() -> None:
                     )
                 )
                 st.write(f"Variant: `{record.variant or '—'}`")
+                st.write(f"Engine: `{record.engine or '—'}`")
                 st.write(f"Backend: `{record.backend or '—'}`")
                 st.write(f"State: **{state}**")
 
