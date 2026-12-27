@@ -45,6 +45,14 @@ image and an optional tag glob. User records are stored per node in
 with the same name. Adding a GitHub record reads release metadata only; the
 asset is not downloaded until installation.
 
+The llama-server records carry a `tag_pattern` (a comma-separated list of
+globs, any match wins) and a `default_tag`. The floating tag (`server`,
+`server-cuda`, `server-vulkan`) tracks the latest upstream build; the
+pinned tags (`server-b4740`, …) name a specific build. The Binaries page's
+tag picker lists both. A pinned tag older than the flag set the generator
+emits refuses to start, and the failure is loud: the container exits at
+start and the flag is named in the log.
+
 ## ComfyUI service
 
 ComfyUI runs as a Docker container (`ghcr.io/genesis-scaffolding/comfyui-cuda`). The service pulls the image, manages the container lifecycle, and bridges files between the source-organised model vault and ComfyUI's role-organised model directory.
