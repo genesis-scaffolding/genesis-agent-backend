@@ -70,6 +70,20 @@ def test_record_union_parses_docker_image_kind() -> None:
     assert record.kind == "docker_image"
 
 
+def test_record_carries_the_engine_type_beside_the_acquisition_kind() -> None:
+    record = parse_installable_record(
+        {
+            "kind": "github_release",
+            "name": "fork",
+            "engine": "llama-server",
+            "repo": "owner/repo",
+            "asset_pattern": "*.tar.gz",
+        }
+    )
+    assert record.engine == "llama-server"
+    assert record.kind == "github_release"
+
+
 def test_record_union_rejects_unknown_kind() -> None:
     with pytest.raises(ValidationError):
         parse_installable_record(
@@ -306,3 +320,27 @@ def test_docker_image_install_lists_registry_tags(tmp_path: Path, monkeypatch) -
     installable = build_installable(_docker_record(tag_pattern="v*"), dirs)
     assert isinstance(installable, DockerImageInstall)
     assert [version.version for version in installable.available_versions()] == ["v2", "v1"]
+
+
+def test_docker_image_install_accepts_a_comma_separated_tag_pattern(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from genesis_worker.utils.installables import docker_image
+
+    monkeypatch.setattr(
+        docker_image,
+        "list_image_tags",
+        lambda repo, *, auth_token=None: [
+            "server",
+            "server-b4740",
+            "server-cuda",
+            "server-vulkan-b4740",
+        ],
+    )
+    dirs = InstallDirs(tmp_path / "data", tmp_path / "cache", tmp_path / "state")
+    installable = build_installable(_docker_record(tag_pattern="server,server-b[0-9]*"), dirs)
+    assert isinstance(installable, DockerImageInstall)
+    assert [version.version for version in installable.available_versions()] == [
+        "server",
+        "server-b4740",
+    ]

@@ -1,4 +1,13 @@
-"""Declarative installable records and seed/override merging."""
+"""Declarative installable records and seed/override merging.
+
+A record carries two independent discriminators. ``kind`` (on the
+subclasses) picks the acquisition — how the artefact is fetched and
+installed, which is the factory's business. ``engine`` picks the engine
+type — how the artefact is run once acquired, which is the engine
+registry's business. They compose: a record can be pulled as a container
+image and run as an engine, or fetched from a GitHub release and run as
+one.
+"""
 
 from __future__ import annotations
 
@@ -13,7 +22,11 @@ class InstallableBase(BaseModel):
     label: str | None = None
     enabled: bool = True
     primary: bool = False
+    # The engine type this record runs as; None = not an engine (the proxy).
+    engine: str | None = None
+    # The selection key: the variant this record answers to.
     variant: str | None = None
+    # The accelerator affinity.
     backend: str | None = None
 
 
@@ -29,6 +42,7 @@ class GithubReleaseRecord(InstallableBase):
 class DockerImageRecord(InstallableBase):
     kind: Literal["docker_image"] = "docker_image"
     image: str
+    # Comma-separated globs: a tag matching any of them is offered.
     tag_pattern: str | None = None
     default_tag: str = "latest"
 

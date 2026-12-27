@@ -29,10 +29,9 @@ from ...utils.installables import (
     InstallableRecord,
     InstallDirs,
     ReleaseCandidate,
-    build_installable,
-    merge_records,
 )
 from . import lifecycle
+from .engine_types import ENGINE_TYPES
 from .export_pi_config import build_provider_from_configs, write_models_json
 from .generate_config import (
     BuildOptions,
@@ -52,6 +51,7 @@ from .options import LlamaSwapOptions
 from .overrides import OverridesStore
 from .radiance import RADIANCE_INSTALLABLE_NAME, RadianceSettings, resolve_group_gids
 from .recipes import BUNDLED_RECIPES_PATH, Recipe, Recipes, RecipesOverlayStore, RecipesStore
+from .record_store import RecordStore
 
 
 class LlamaSwapService(InferenceService):
@@ -86,17 +86,22 @@ class LlamaSwapService(InferenceService):
         self._recipes_overlay = RecipesOverlayStore(self._override_recipes_path)
         self._overrides = OverridesStore(self._overrides_path)
 
-        self._user_records: list[InstallableRecord] = []
-        self._records = merge_records(self._seeds, self._user_records)
-        self._installables: dict[str, ServiceInstall] = {}
-        try:
-            self.set_installable_records(list(opts.installables))
-        except ValueError as exc:
-            self._installable_records_error = str(exc)
-            self._user_records = []
+        self._store = RecordStore(
+            self._seeds,
+            dirs=InstallDirs(
+                data_dir=ctx.data_dir,
+                cache_dir=ctx.cache_dir,
+                state_dir=ctx.state_dir,
+            ),
+            secrets=ctx.secrets,
+            engine_types=ENGINE_TYPES,
+        )
+        self._store.load_user(list(opts.installables))
+        if self._store.error is not None:
+            self._installable_records_error = self._store.error
             self._options.installables = []
-            self._records = merge_records(self._seeds, self._user_records)
-            self._rebuild_installables()
+        else:
+            self._options.installables = list(self._store.user_records)
         self._github_token = ctx.secrets.get("github_token")
 
     def is_available(self) -> bool:
@@ -123,40 +128,22 @@ class LlamaSwapService(InferenceService):
         return "OpenAI-compatible LLM server"
 
     def installs(self) -> list[ServiceInstall]:
-        return list(self._installables.values())
+        return list(self._store.installables.values())
 
     def primary_installable(self) -> ServiceInstall | None:
         """The installable marked as primary, normally the llama-swap proxy."""
-        for record in self._records:
+        for record in self._store.records:
             if record.enabled and record.primary:
-                return self._installables.get(record.name)
+                return self._store.installables.get(record.name)
         return None
-
-    def _build_installables(
-        self,
-        records: list[InstallableRecord],
-    ) -> dict[str, ServiceInstall]:
-        dirs = InstallDirs(
-            data_dir=self._ctx.data_dir,
-            cache_dir=self._ctx.cache_dir,
-            state_dir=self._ctx.state_dir,
-        )
-        return {
-            record.name: build_installable(record, dirs, secrets=self._ctx.secrets)
-            for record in records
-            if record.enabled
-        }
-
-    def _rebuild_installables(self) -> None:
-        self._installables = self._build_installables(self._records)
 
     def installable_records(self) -> list[InstallableRecord]:
         """All merged records, including disabled overrides."""
-        return list(self._records)
+        return self._store.records
 
     def user_installable_records(self) -> list[InstallableRecord]:
         """The user-owned records persisted in the service sidecar."""
-        return list(self._user_records)
+        return self._store.user_records
 
     def radiance_image_ref(self) -> str | None:
         """The image ref the radiance command runs.
@@ -191,31 +178,15 @@ class LlamaSwapService(InferenceService):
 
     def set_installable_records(self, user_records: list[InstallableRecord]) -> None:
         """Replace the in-memory user records and rebuild the installables."""
-        names = [record.name for record in user_records]
-        if len(names) != len(set(names)):
-            raise ValueError("installable record names must be unique")
-        merged = merge_records(self._seeds, user_records)
-        variants = [
-            record.variant
-            for record in merged
-            if record.kind == "github_release" and record.variant
-        ]
-        if "auto" in variants:
-            raise ValueError("installable record variant key 'auto' is reserved")
-        if len(variants) != len(set(variants)):
-            raise ValueError("installable record variant keys must be unique")
-        installables = self._build_installables(merged)
-        self._user_records = list(user_records)
+        self._store.set_user(user_records)
         self._options.installables = list(user_records)
-        self._records = merged
-        self._installables = installables
 
     def disable_installable(self, name: str) -> None:
         """Uninstall and hide a record, leaving a disabled user override."""
-        record = next((item for item in self._records if item.name == name), None)
+        record = next((item for item in self._store.records if item.name == name), None)
         if record is None:
             raise KeyError(f"unknown installable {name!r}")
-        installable = self._installables.get(name)
+        installable = self._store.installables.get(name)
         try:
             active_binary = self.effective_llama_server_binary()
         except RuntimeError:
@@ -230,7 +201,7 @@ class LlamaSwapService(InferenceService):
         if installable is not None:
             self.uninstall_installable(name)
         disabled = record.model_copy(update={"enabled": False})
-        overrides = {item.name: item for item in self._user_records}
+        overrides = {item.name: item for item in self._store.user_records}
         overrides[name] = disabled
         self.set_installable_records(list(overrides.values()))
 
@@ -283,7 +254,7 @@ class LlamaSwapService(InferenceService):
         """Variant keys exposed by the currently enabled records."""
         return [
             record.variant
-            for record in self._records
+            for record in self._store.records
             if (record.enabled and record.kind == "github_release" and record.variant is not None)
         ]
 
@@ -378,7 +349,7 @@ class LlamaSwapService(InferenceService):
         record = self._record_for_variant(variant)
         if record is None:
             return None
-        installable = self._installables.get(record.name)
+        installable = self._store.installables.get(record.name)
         if installable is None:
             return None
         binary = installable.binary_path()
@@ -388,7 +359,7 @@ class LlamaSwapService(InferenceService):
         return next(
             (
                 record
-                for record in self._records
+                for record in self._store.records
                 if (
                     record.enabled and record.kind == "github_release" and record.variant == variant
                 )
@@ -399,10 +370,10 @@ class LlamaSwapService(InferenceService):
     def _auto_resolve(self) -> str | None:
         """Force the installable whose backend matches the selected device."""
         backend = self.effective_default_device.variant
-        for record in self._records:
+        for record in self._store.records:
             if not record.enabled or record.backend != backend:
                 continue
-            installable = self._installables.get(record.name)
+            installable = self._store.installables.get(record.name)
             if installable is None:
                 continue
             binary = installable.binary_path()
@@ -425,10 +396,10 @@ class LlamaSwapService(InferenceService):
     def _backend_for_binary_path(self, binary_path: str | None) -> str | None:
         if binary_path is None:
             return None
-        for record in self._records:
+        for record in self._store.records:
             if not record.enabled:
                 continue
-            installable = self._installables.get(record.name)
+            installable = self._store.installables.get(record.name)
             if installable is None:
                 continue
             binary = installable.binary_path()

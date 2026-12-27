@@ -365,6 +365,7 @@ def _render_installable_form() -> None:
         "enabled": bool(draft.get("enabled", True)),
         "primary": bool(draft.get("primary", False)),
         "variant": clean_variant if kind == _KIND_GITHUB else None,
+        "engine": draft.get("engine") or None,
     }
     lookup_warning: str | None = None
     try:
