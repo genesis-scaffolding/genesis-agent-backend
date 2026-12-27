@@ -36,7 +36,7 @@ from .engines import (
     engine_acquisition_kinds,
     engine_module,
 )
-from .engines.base import EngineOption
+from .engines.base import EngineOption, ModelKind
 from .engines.radiance import RADIANCE_INSTALLABLE_NAME, RadianceSettings, resolve_group_gids
 from .export_pi_config import build_provider_from_configs, write_models_json
 from .generate_config import (
@@ -157,20 +157,26 @@ class LlamaSwapService(InferenceService):
         accelerator affinity and the identity of the artefact it runs.
         A record whose engine type is unknown is skipped: the record
         store already reports it.
+
+        An operator's override of a seed record inherits the seed's
+        engine type when it does not declare one: the override replaces
+        how the artefact is acquired, not which engine runs it.
         """
+        seed_engines = {record.name: record.engine for record in self._seeds}
         options: list[EngineOption] = []
         for order, record in enumerate(self._store.records):
-            if record.engine is None or not record.enabled:
+            engine = record.engine or seed_engines.get(record.name)
+            if engine is None or not record.enabled:
                 continue
             try:
-                module = engine_module(record.engine)
+                module = engine_module(engine)
             except UnknownEngineType:
                 continue
             installable = self._store.installables.get(record.name)
             options.append(
                 EngineOption(
                     name=record.name,
-                    engine_type=record.engine,
+                    engine_type=engine,
                     key=record.variant,
                     backend=record.backend,
                     model_kinds=module.model_kinds,
@@ -428,45 +434,14 @@ class LlamaSwapService(InferenceService):
                     return str(bp)
         return None
 
-    def _backend_for_binary_path(self, binary_path: str | None) -> str | None:
-        if binary_path is None:
-            return None
-        for record in self._store.records:
-            if not record.enabled:
-                continue
-            installable = self._store.installables.get(record.name)
-            if installable is None:
-                continue
-            binary = installable.binary_path()
-            if binary is not None and str(binary) == binary_path:
-                return record.backend
-        return None
-
     def _build_options(self) -> BuildOptions:
-        """Build :class:`BuildOptions` with ``default_binary`` re-resolved.
+        """Build :class:`BuildOptions` for one config generation.
 
-        Re-resolved on every call so newly installed variants are picked
-        up on the next config regen without restarting the worker.
-
-        ``binary_variant`` is the resolved variant name when a framework-
-        managed binary is in play (``"cuda" / "vulkan" / "cpu"``). It is
-        ``None`` when the legacy ``default_binary_rel`` fallback is the
-        resolved path, so the cmd renderer does not emit any env-var
-        prefix for legacy binaries (we do not know what backend they
-        use).
+        The engine options are re-resolved on every call so a newly
+        installed variant is picked up on the next config regen without
+        restarting the worker.
         """
-        variant = self.llama_server_variant
-        resolved_variant: str | None
-        if variant is None:
-            resolved_variant = None
-        elif variant == "auto":
-            binary_path = self._default_llama_server_binary()
-            resolved_variant = self._backend_for_binary_path(binary_path)
-        else:
-            record = self._record_for_variant(variant)
-            if record is None:
-                raise RuntimeError(f"no llama-server binary for variant {variant!r}")
-            resolved_variant = record.backend
+        self._require_installed_engine()
         image_ref = self.radiance_image_ref()
         radiance: RadianceSettings | None = None
         if image_ref is not None:
@@ -494,11 +469,11 @@ class LlamaSwapService(InferenceService):
             repo_root=self._ctx.repo_root,
             kv_quant_over=self._options.kv_quant_over_bytes,
             mmproj_offload_over=self._options.mmproj_offload_over_bytes,
-            default_binary=self._default_llama_server_binary(),
             default_binary_rel=self._options.default_binary_rel,
-            binary_variant=resolved_variant,
-            engine_options=self.engine_options(),
-            service_default_device=self.effective_default_device,
+            engine_options=self._generation_engine_options(),
+            device=self.effective_default_device,
+            service_engine_keys=self._service_engine_keys(),
+            engine_knobs={},
             hardcoded_flags=(
                 tuple(self._options.hardcoded_flags)
                 if self._options.hardcoded_flags is not None
@@ -507,6 +482,56 @@ class LlamaSwapService(InferenceService):
             radiance=radiance,
             health_check_timeout_s=self._options.health_check_timeout_s,
         )
+
+    def _service_engine_keys(self) -> dict[str, str]:
+        """The service-level engine choice, per model kind.
+
+        The variant setting names the selection key for GGUF models.
+        ``auto`` leaves the choice to the cascade (the hardware
+        affinity decides); the legacy path names no engine option at
+        all — the operator's own hand-built binary is not one of them.
+        """
+        variant = self.llama_server_variant
+        if variant is None or variant == "auto":
+            return {}
+        return {ModelKind.GGUF.value: variant}
+
+    def _generation_engine_options(self) -> tuple[EngineOption, ...]:
+        """The engine options the config generator may choose from.
+
+        The legacy path (no variant setting) means the operator runs
+        their own hand-built llama-server: the framework-managed
+        binaries are not in play, so they do not enter the cascade.
+        """
+        options = self.engine_options()
+        if self.llama_server_variant is not None:
+            return options
+        return tuple(option for option in options if ModelKind.GGUF.value not in option.model_kinds)
+
+    def _require_installed_engine(self) -> None:
+        """Fail loud when the service-level engine choice is not installed.
+
+        ADR-039 Q3: a config that names a missing binary fails at model
+        start, silently. The check runs before the regeneration, so the
+        operator sees the error instead of a config with no models.
+        """
+        variant = self.llama_server_variant
+        if variant is None:
+            return  # the legacy path: the operator's own binary
+        if variant == "auto":
+            self._default_llama_server_binary()  # raises when the matching binary is missing
+            return
+        record = self._record_for_variant(variant)
+        installable = self._store.installables.get(record.name) if record is not None else None
+        if installable is None or installable.binary_path() is None:
+            raise RuntimeError(
+                f"the {variant} llama-server variant is not installed — "
+                "install it via the Binaries page"
+            )
+        if not any(option.key == variant for option in self._generation_engine_options()):
+            raise RuntimeError(
+                f"the {variant} record declares no engine type — set it via the Binaries page"
+            )
 
     def is_ready_to_serve(self) -> bool:
         """True iff a llama-server binary is reachable for config generation.
@@ -700,7 +725,7 @@ class LlamaSwapService(InferenceService):
         return read_generated_at(self._config_path)
 
     def evaluate_model_config_report(self, catalog: Catalog) -> EvaluationReport:
-        """Resolve catalog entries and report models skipped by invalid overrides."""
+        """Resolve catalog entries and report the models that were skipped."""
         return evaluate_all_report(
             catalog,
             self._recipes.load(),

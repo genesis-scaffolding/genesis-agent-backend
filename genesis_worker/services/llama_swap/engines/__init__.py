@@ -79,6 +79,13 @@ class EngineRegistry:
         self._ensure_discovered()
         return tuple(sorted(self._modules))
 
+    def modules_for_kind(self, model_kind: str) -> tuple[EngineModule, ...]:
+        """The modules that serve a model kind, in registration order."""
+        self._ensure_discovered()
+        return tuple(
+            module for module in self._modules.values() if model_kind in module.model_kinds
+        )
+
     def errors(self) -> Mapping[str, str]:
         """The modules that failed to load, and why."""
         self._ensure_discovered()
@@ -121,6 +128,16 @@ def known_engine_types() -> tuple[str, ...]:
     return _REGISTRY.known_types()
 
 
+def engine_module_for_kind(model_kind: str) -> EngineModule | None:
+    """The module that serves a model kind, when exactly one does.
+
+    The mapping kind → eligible engine types comes from the registry,
+    not from a table in the core.
+    """
+    matches = _REGISTRY.modules_for_kind(model_kind)
+    return matches[0] if len(matches) == 1 else None
+
+
 def discovery_errors() -> Mapping[str, str]:
     """The engine modules that failed to load, and why."""
     return _REGISTRY.errors()
@@ -140,6 +157,7 @@ __all__ = [
     "discovery_errors",
     "engine_acquisition_kinds",
     "engine_module",
+    "engine_module_for_kind",
     "known_engine_types",
     "register",
 ]

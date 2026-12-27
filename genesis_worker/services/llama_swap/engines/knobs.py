@@ -9,9 +9,19 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Literal
 
 KnobKind = Literal["int", "float", "bool", "str", "select", "mapping", "model", "list"]
+
+
+class FieldSource(StrEnum):
+    """Where a resolved knob's effective value came from."""
+
+    OVERRIDE = "override"  # from the per-model override file
+    RECIPE = "recipe"  # from the matched recipe
+    DEFAULT = "default"  # from the default recipe
+    COMPUTED = "computed"  # the engine's own fallback
 
 
 @dataclass(frozen=True)
@@ -53,4 +63,4 @@ class EngineKnobSpec:
         return knob.vocabulary if knob is not None else ()
 
 
-__all__ = ["EngineKnob", "EngineKnobSpec", "KnobKind"]
+__all__ = ["EngineKnob", "EngineKnobSpec", "FieldSource", "KnobKind"]

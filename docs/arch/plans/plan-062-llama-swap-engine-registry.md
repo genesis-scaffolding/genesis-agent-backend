@@ -685,6 +685,54 @@ the file list in §7.1 that the later phases build on.
   `service_keys: Mapping[str, str]` and the option slice maps a model
   kind to the wanted selection key. Phases 3 and 4 carry that shape.
 
+### 8.2 Phase-3 handoff (what phases 4 and 5 inherit)
+
+Phase 3 landed the pure cascade and the delegation; the notes below are
+the deltas from the file list in §7.1 that the later phases build on.
+
+* **`engines/selection.py` exists already**, holding
+  `select_engine_option()` and `EngineSelection`. The cascade is pure:
+  no I/O, no globals, no service access. It takes
+  `service_keys: Mapping[str, str]` (the plan-gate revision) and returns
+  the chosen option, its source (`override` / `recipe` / `service` /
+  `default`), the error and the warnings.
+* **The affinity table lives in the cascade**, keyed by the option's
+  backend (`cuda` → nvidia, `vulkan` → amd/intel, `rocm` → amd, `cpu` →
+  any). The automatic pick ranks the affinity-eligible candidates by
+  affinity, then by install state, then by declaration order. The CPU
+  build is the fallback on any device.
+* **`BuildOptions` lost `default_binary` and `binary_variant`** and
+  gained `engine_options`, `device` (the effective service default;
+  `service_default_device` is gone), `service_engine_keys` and
+  `engine_knobs`.
+* **The rendering lives in the modules.** The llama-server command
+  builder moved to `engines/llama_server.py`; the radiance command and
+  its YAML file moved to `engines/radiance.py` (the file is returned as
+  a `SidecarFile` and the generator writes it and hashes it into the
+  entry). The core assembles the llama-swap payload from the
+  `EngineCommand`; the payload key order is unchanged.
+* **`FieldSource` moved to `engines/knobs.py`** (re-exported from
+  `generate_config.py`): the provenance of a resolved knob.
+* **The per-model override key that names the engine option is
+  `engine`** (`overrides.<entry>.engine`), the selection key of the
+  option. Phase 4 validates the override keys against the module's spec.
+* **The legacy path is the absence of engine options.** With no variant
+  setting the framework-managed llama-server binaries do not enter the
+  cascade, and the generator falls back to `default_binary_rel` — the
+  pre-variant workflow, unchanged.
+* **An operator's override of a seed record inherits the seed's engine
+  type** when it does not declare one: the override replaces how the
+  artefact is acquired, not which engine runs it. A new record must
+  declare its engine type (the Binaries page's form, phase 6).
+* **The radiance path passes no device to the cascade**: radiance models
+  carry no device pin (the container selects its own GPU through
+  `ROCR_VISIBLE_DEVICES`), so the host's accelerator does not gate the
+  choice. The cascade still rejects a rad model on a non-AMD host when
+  it is given a device.
+* **A container engine pulls its image on first start**, so a
+  not-installed image does not skip the model; a host binary has to be
+  there, so a not-installed binary is an error (ADR-039 Q3).
+
 ---
 
 ## 9. QA plan

@@ -14,6 +14,7 @@ import yaml
 from genesis_worker.contracts.catalog import Catalog, ModelEntry, ModelPiece
 from genesis_worker.services.llama_swap.engines.radiance import RadianceSettings
 from genesis_worker.services.llama_swap.generate_config import (
+    SIDECAR_KEY,
     BuildOptions,
     build_config,
     emit_payload,
@@ -216,7 +217,9 @@ def test_write_config_reports_a_change_when_only_the_radiance_file_changed(
 
     changed = [(entry_id, dict(data)) for entry_id, data in entries]
     sidecar = tmp_path / "radiance" / "qwen3-8-27b-mxfp4.yaml"
-    changed[0][1]["_radiance_config"] = sidecar.read_text() + "\n# changed\n"
+    sidecars = [dict(item) for item in changed[0][1][SIDECAR_KEY]]
+    sidecars[0]["content"] = sidecar.read_text() + "\n# changed\n"
+    changed[0][1][SIDECAR_KEY] = sidecars
 
     assert write_config(out, changed, root="/tmp", generated_at="x") is True
     assert sidecar.read_text().endswith("# changed\n")

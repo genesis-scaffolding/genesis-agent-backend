@@ -49,6 +49,7 @@ def _user_record(**overrides: object) -> dict[str, object]:
     values: dict[str, object] = {
         "kind": "github_release",
         "name": "llama-server-prism",
+        "engine": "llama-server",
         "variant": "prism",
         "backend": "vulkan",
         "repo": "PrismML-Eng/llama.cpp",
@@ -115,8 +116,8 @@ def test_seed_records_include_the_radiance_docker_image() -> None:
     assert record.image == "stilldeadcode/radiance"
     assert record.default_tag == "latest"
     assert record.primary is False
-    assert record.variant is None
-    assert record.backend is None
+    assert record.variant == "radiance"
+    assert record.backend == "rocm"
 
 
 def test_radiance_record_builds_a_docker_image_installable(tmp_path: Path) -> None:
@@ -371,7 +372,7 @@ def test_set_llama_server_variant_rejects_unknown_variant(tmp_path: Path) -> Non
         svc.set_llama_server_variant("metaverse")
 
 
-def test_backend_of_selected_record_drives_build_options(tmp_path: Path) -> None:
+def test_the_selected_record_drives_the_engine_option(tmp_path: Path) -> None:
     svc = LlamaSwapService(
         service_ctx(
             tmp_path,
@@ -383,7 +384,12 @@ def test_backend_of_selected_record_drives_build_options(tmp_path: Path) -> None
     )
     installable = next(item for item in svc.installs() if item.name == "llama-server-prism")
     _install_fake_binary(installable)
-    assert svc._build_options().binary_variant == "vulkan"  # noqa: SLF001
+    options = svc._build_options()  # noqa: SLF001
+    assert options.service_engine_keys == {"gguf": "prism"}
+    selected = next(option for option in options.engine_options if option.key == "prism")
+    assert selected.backend == "vulkan"
+    assert selected.identity is not None
+    assert selected.identity.ref == str(installable.binary_path())
 
 
 def test_disable_installable_uninstalls_and_hides_record(tmp_path: Path) -> None:

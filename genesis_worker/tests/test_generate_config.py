@@ -18,7 +18,12 @@ import yaml
 from genesis_worker.contracts.catalog import Catalog, ModelEntry, ModelPiece
 from genesis_worker.contracts.classify import classify
 from genesis_worker.contracts.host import GpuDevice
-from genesis_worker.services.llama_swap.engines.base import ModelKind
+from genesis_worker.services.llama_swap.engines.base import (
+    Deployment,
+    EngineIdentity,
+    EngineOption,
+    ModelKind,
+)
 from genesis_worker.services.llama_swap.engines.radiance import (
     CONTAINER_CONFIG_PATH,
     KvCacheDtype,
@@ -50,6 +55,24 @@ from genesis_worker.services.llama_swap.recipes import (
 @pytest.fixture
 def options(tmp_path: Path) -> BuildOptions:
     return BuildOptions(repo_root=tmp_path)
+
+
+def _engine_option(
+    binary: str,
+    *,
+    name: str = "llama-server-cuda",
+    key: str = "cuda",
+    backend: str = "cuda",
+) -> EngineOption:
+    """An installed engine option: the binary the cascade would pick."""
+    return EngineOption(
+        name=name,
+        engine_type="llama-server",
+        key=key,
+        backend=backend,
+        model_kinds=("gguf",),
+        identity=EngineIdentity(deployment=Deployment.BINARY, ref=binary),
+    )
 
 
 def _recipe(
@@ -289,14 +312,14 @@ def test_binary_falls_back_to_default_rel(options: BuildOptions) -> None:
     assert evaluated.provenance["binary"] == FieldSource.COMPUTED
 
 
-def test_default_binary_in_cascade(tmp_path: Path) -> None:
-    """``options.default_binary`` wins over the default recipe's binary and the legacy path."""
+def test_the_selected_engine_binary_in_cascade(tmp_path: Path) -> None:
+    """The selected engine's binary wins over the default recipe's binary and the legacy path."""
     from genesis_worker.services.llama_swap.recipes import Recipe
 
     default_binary = str(tmp_path / "framework-managed-llama-server")
     options = BuildOptions(
         repo_root=tmp_path,
-        default_binary=default_binary,
+        engine_options=(_engine_option(default_binary),),
     )
     recipe = _recipe()
     default_recipe = Recipe(name="default", binary="vendor/somewhere/llama-server")
@@ -305,19 +328,19 @@ def test_default_binary_in_cascade(tmp_path: Path) -> None:
     assert evaluated.provenance["binary"] == FieldSource.COMPUTED
 
 
-def test_default_binary_none_falls_through_to_legacy(options: BuildOptions) -> None:
-    """``default_binary=None` keeps the legacy path as the resolved binary."""
+def test_no_engine_option_falls_through_to_legacy(options: BuildOptions) -> None:
+    """No engine option serves the kind → the legacy path is the resolved binary."""
     recipe = _recipe()
     evaluated = _evaluate(recipe, options)
     expected = str((options.repo_root / "vendor/llama.cpp/build/bin/llama-server").resolve())
     assert evaluated.binary == expected
 
 
-def test_default_binary_loses_to_recipe_binary(tmp_path: Path) -> None:
-    """A per-model recipe's binary (e.g. bonsai) beats the service-managed default."""
+def test_the_selected_engine_binary_loses_to_recipe_binary(tmp_path: Path) -> None:
+    """A per-model recipe's binary (e.g. bonsai) beats the selected engine's binary."""
     options = BuildOptions(
         repo_root=tmp_path,
-        default_binary=str(tmp_path / "framework-llama-server"),
+        engine_options=(_engine_option(str(tmp_path / "framework-llama-server")),),
     )
     recipe = _recipe(binary="vendor/prism-llama.cpp/build/bin/llama-server")
     evaluated = _evaluate(recipe, options)
@@ -386,7 +409,7 @@ def test_cmd_emits_kv_unified_even_with_recipe_binary(tmp_path: Path) -> None:
     """Per-model recipe binary doesn't suppress the hardcoded flags."""
     options = BuildOptions(
         repo_root=tmp_path,
-        default_binary=str(tmp_path / "framework-llama-server"),
+        engine_options=(_engine_option(str(tmp_path / "framework-llama-server")),),
     )
     recipe = _recipe(binary="vendor/prism-llama.cpp/build/bin/llama-server")
     evaluated = _evaluate(recipe, options)
@@ -754,13 +777,12 @@ def test_cmd_no_env_when_device_unset(options: BuildOptions) -> None:
 def test_cmd_emits_cuda_visible_devices_for_cuda_binary(
     options: BuildOptions, tmp_path: Path
 ) -> None:
-    """binary_variant=cuda + device=nvidia → CUDA_VISIBLE_DEVICES=0 in env list."""
+    """The cuda engine option + an nvidia device → CUDA_VISIBLE_DEVICES=0 in the env list."""
     cuda_binary = tmp_path / "cuda-llama-server"
     cuda_binary.write_text("#!/bin/sh\n")
     opts = BuildOptions(
         repo_root=tmp_path,
-        default_binary=str(cuda_binary),
-        binary_variant="cuda",
+        engine_options=(_engine_option(str(cuda_binary)),),
     )
     evaluated = _evaluate(_recipe(), opts, overrides={"device": _device("nvidia", 0, "RTX 2060")})
     assert evaluated.device is not None
@@ -771,13 +793,16 @@ def test_cmd_emits_cuda_visible_devices_for_cuda_binary(
 
 
 def test_cmd_emits_vk_visible_devices_for_vulkan_amd(options: BuildOptions, tmp_path: Path) -> None:
-    """binary_variant=vulkan + device=amd → GGML_VK_VISIBLE_DEVICES=0 in env list."""
+    """The vulkan engine option + an amd device → GGML_VK_VISIBLE_DEVICES=0 in the env list."""
     vk_binary = tmp_path / "vk-llama-server"
     vk_binary.write_text("#!/bin/sh\n")
     opts = BuildOptions(
         repo_root=tmp_path,
-        default_binary=str(vk_binary),
-        binary_variant="vulkan",
+        engine_options=(
+            _engine_option(
+                str(vk_binary), name="llama-server-vulkan", key="vulkan", backend="vulkan"
+            ),
+        ),
     )
     evaluated = _evaluate(
         _recipe(), opts, overrides={"device": _device("amd", 0, "Vulkan device 0")}
@@ -793,8 +818,11 @@ def test_cmd_emits_vk_visible_devices_for_vulkan_intel(
     vk_binary.write_text("#!/bin/sh\n")
     opts = BuildOptions(
         repo_root=tmp_path,
-        default_binary=str(vk_binary),
-        binary_variant="vulkan",
+        engine_options=(
+            _engine_option(
+                str(vk_binary), name="llama-server-vulkan", key="vulkan", backend="vulkan"
+            ),
+        ),
     )
     evaluated = _evaluate(
         _recipe(), opts, overrides={"device": _device("intel", 0, "Vulkan device 0")}
@@ -810,39 +838,44 @@ def test_cmd_emits_uses_specific_index_not_always_zero(
     cuda_binary = tmp_path / "cuda-llama-server"
     opts = BuildOptions(
         repo_root=tmp_path,
-        default_binary=str(cuda_binary),
-        binary_variant="cuda",
+        engine_options=(_engine_option(str(cuda_binary)),),
     )
     evaluated = _evaluate(_recipe(), opts, overrides={"device": _device("nvidia", 2, "third card")})
     assert evaluated.env == ("CUDA_VISIBLE_DEVICES=2",)
 
 
-def test_cmd_no_env_when_variant_legacy(options: BuildOptions) -> None:
-    """binary_variant=None (legacy fallback) → no env entries regardless of device."""
+def test_cmd_no_env_when_no_engine_option(options: BuildOptions) -> None:
+    """The legacy path (no engine option) → no env entries regardless of device."""
     evaluated = _evaluate(_recipe(), options, overrides={"device": _device()})
     assert evaluated.env == ()
 
 
 def test_cmd_no_env_when_vendor_mismatch(options: BuildOptions, tmp_path: Path) -> None:
-    """device=amd but binary is cuda → unknown combo, no env (silent no-op)."""
+    """device=amd but the chosen engine is the cuda one → unknown combo, no env."""
     cuda_binary = tmp_path / "cuda-llama-server"
     opts = BuildOptions(
         repo_root=tmp_path,
-        default_binary=str(cuda_binary),
-        binary_variant="cuda",
+        engine_options=(_engine_option(str(cuda_binary)),),
     )
-    evaluated = _evaluate(_recipe(), opts, overrides={"device": _device("amd", 0, "mismatched")})
+    # An explicit per-model choice is honoured even when it contradicts
+    # the hardware; the device env is then unknown, so none is emitted.
+    evaluated = _evaluate(
+        _recipe(),
+        opts,
+        overrides={"device": _device("amd", 0, "mismatched"), "engine": "cuda"},
+    )
     assert evaluated.env == ()
     assert evaluated.cmd.startswith(f"{cuda_binary} \\")
 
 
 def test_cmd_no_env_when_cpu_binary(options: BuildOptions, tmp_path: Path) -> None:
-    """binary_variant=cpu + any device → no env (CpuDevice.env_entry returns None)."""
+    """The cpu engine option + any device → no env (CpuDevice.env_entry returns None)."""
     cpu_binary = tmp_path / "cpu-llama-server"
     opts = BuildOptions(
         repo_root=tmp_path,
-        default_binary=str(cpu_binary),
-        binary_variant="cpu",
+        engine_options=(
+            _engine_option(str(cpu_binary), name="llama-server-cpu", key="cpu", backend="cpu"),
+        ),
     )
     evaluated = _evaluate(_recipe(), opts, overrides={"device": _device("nvidia", 0, "ignored")})
     assert evaluated.env == ()
@@ -901,46 +934,44 @@ def test_device_computed_when_nothing_set(options: BuildOptions) -> None:
     assert evaluated.provenance["device"] == FieldSource.COMPUTED
 
 
-def test_service_default_device_cascades_into_per_model_resolution(
+def test_the_service_device_cascades_into_per_model_resolution(
     options: BuildOptions, tmp_path: Path
 ) -> None:
-    """service_default_device sits in the cascade between default_recipe and None.
+    """The service device sits in the cascade between default_recipe and None.
 
     The service-level option is the head honcho: every model that
     doesn't explicitly override inherits the service default. With no
     override, recipe, or default_recipe value, the cascade lands on
-    options.service_default_device.
+    options.device.
     """
     service_device = _device("nvidia", 0, "RTX 2060")
     opts = BuildOptions(
         repo_root=tmp_path,
-        service_default_device=service_device,
+        device=service_device,
     )
     evaluated = _evaluate(_recipe(), opts)
     assert evaluated.device == service_device
     assert evaluated.provenance["device"] == FieldSource.COMPUTED
 
 
-def test_per_model_override_beats_service_default_device(
-    options: BuildOptions, tmp_path: Path
-) -> None:
+def test_per_model_override_beats_the_service_device(options: BuildOptions, tmp_path: Path) -> None:
     service_device = _device("nvidia", 0, "RTX 2060")
     override_device = _device("nvidia", 1, "A4000")
     opts = BuildOptions(
         repo_root=tmp_path,
-        service_default_device=service_device,
+        device=service_device,
     )
     evaluated = _evaluate(_recipe(), opts, overrides={"device": override_device})
     assert evaluated.device == override_device
     assert evaluated.provenance["device"] == FieldSource.OVERRIDE
 
 
-def test_recipe_default_beats_service_default_device(options: BuildOptions, tmp_path: Path) -> None:
+def test_recipe_default_beats_the_service_device(options: BuildOptions, tmp_path: Path) -> None:
     service_device = _device("nvidia", 0, "RTX 2060")
     recipe_default_device = _device("amd", 0, "Radeon")
     opts = BuildOptions(
         repo_root=tmp_path,
-        service_default_device=service_device,
+        device=service_device,
     )
     default_recipe = Recipe(name="default", device=recipe_default_device)
     evaluated = evaluate_recipe(
@@ -966,8 +997,7 @@ def test_legacy_gpu_override_key_still_works(options: BuildOptions, tmp_path: Pa
     cuda_binary = tmp_path / "cuda-llama-server"
     opts = BuildOptions(
         repo_root=tmp_path,
-        default_binary=str(cuda_binary),
-        binary_variant="cuda",
+        engine_options=(_engine_option(str(cuda_binary)),),
     )
     evaluated = _evaluate(_recipe(), opts, overrides={"gpu": legacy_override})
     assert evaluated.device == legacy_override
@@ -988,8 +1018,11 @@ def test_yaml_roundtrip_dict_coerces_to_compute_device(
     vk_binary = tmp_path / "vk-llama-server"
     opts = BuildOptions(
         repo_root=tmp_path,
-        default_binary=str(vk_binary),
-        binary_variant="vulkan",
+        engine_options=(
+            _engine_option(
+                str(vk_binary), name="llama-server-vulkan", key="vulkan", backend="vulkan"
+            ),
+        ),
     )
     # The shape produced by ``OverridesStore.save`` after a GpuDevice
     # is round-tripped through yaml: a plain dict with a ``vendor`` key.
@@ -1008,11 +1041,12 @@ def test_yaml_roundtrip_empty_dict_coerces_to_cpu_device(
     """CpuDevice's yaml shape is ``{}``; cascade reconstructs the instance."""
     from genesis_worker.contracts.host import CpuDevice
 
-    cuda_binary = tmp_path / "cuda-llama-server"
+    cpu_binary = tmp_path / "cpu-llama-server"
     opts = BuildOptions(
         repo_root=tmp_path,
-        default_binary=str(cuda_binary),
-        binary_variant="cuda",
+        engine_options=(
+            _engine_option(str(cpu_binary), name="llama-server-cpu", key="cpu", backend="cpu"),
+        ),
     )
     evaluated = _evaluate(_recipe(), opts, overrides={"device": {}})
     assert isinstance(evaluated.device, CpuDevice)
@@ -1037,9 +1071,8 @@ def test_emit_payload_includes_env_for_cuda_device(tmp_path: Path) -> None:
     cuda_binary.write_text("#!/bin/sh\n")
     opts = BuildOptions(
         repo_root=tmp_path,
-        default_binary=str(cuda_binary),
-        binary_variant="cuda",
-        service_default_device=_device("nvidia", 0, "RTX 2060"),
+        engine_options=(_engine_option(str(cuda_binary)),),
+        device=_device("nvidia", 0, "RTX 2060"),
     )
     entries = build_config(_catalog(), _recipes(), options=opts)
     payload = emit_payload(entries, root="/tmp", generated_at="2026-01-01T00:00:00+00:00")
@@ -1055,7 +1088,7 @@ def test_emit_payload_omits_env_when_empty(tmp_path: Path) -> None:
         emit_payload,
     )
 
-    opts = BuildOptions(repo_root=tmp_path)  # no service_default_device, no variant
+    opts = BuildOptions(repo_root=tmp_path)  # no service device, no engine option
     entries = build_config(_catalog(), _recipes(), options=opts)
     payload = emit_payload(entries, root="/tmp", generated_at="2026-01-01T00:00:00+00:00")
     first_model = next(iter(payload["models"].values()))
@@ -1101,6 +1134,20 @@ def _recipes():
 # ---------------------------------------------------------------------------
 
 
+def _radiance_option() -> EngineOption:
+    """The radiance engine option: the image the engine runs."""
+    return EngineOption(
+        name="radiance",
+        engine_type="radiance",
+        key="radiance",
+        backend="rocm",
+        model_kinds=("rad",),
+        identity=EngineIdentity(
+            deployment=Deployment.CONTAINER, ref="stilldeadcode/radiance:latest"
+        ),
+    )
+
+
 def _radiance_options(tmp_path: Path, **overrides: object) -> BuildOptions:
     values: dict[str, object] = {
         "image_ref": "stilldeadcode/radiance:latest",
@@ -1110,6 +1157,7 @@ def _radiance_options(tmp_path: Path, **overrides: object) -> BuildOptions:
     values.update(overrides)
     return BuildOptions(
         repo_root=tmp_path,
+        engine_options=(_radiance_option(),),
         radiance=RadianceSettings(**values),  # type: ignore[arg-type]
     )
 

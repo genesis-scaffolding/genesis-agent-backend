@@ -66,10 +66,17 @@ class EngineOption:
 
 @dataclass(frozen=True)
 class SidecarFile:
-    """A file an engine wants written next to ``config.yaml``."""
+    """A file an engine wants written next to ``config.yaml``.
+
+    ``hash_key`` is the payload key the file's content hash rides
+    under: the knobs live in the file, so without the hash a knob
+    change would leave ``config.yaml`` unchanged and llama-swap would
+    not reload the model (ADR-044).
+    """
 
     path: Path
     content: str
+    hash_key: str = ""
 
 
 @dataclass(frozen=True)

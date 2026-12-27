@@ -29,6 +29,14 @@ _RECIPE_ENGINE_TAGS: Mapping[ModelKind, str] = {
     ModelKind.RAD: "radiance",
 }
 
+# The engine type each recipe tag names, in the registry's vocabulary.
+# The recipe migration (the knob payload) replaces the tag with the
+# engine type itself and drops this map.
+_TAG_ENGINE_TYPES: Mapping[str, str] = {
+    "llama_server": "llama-server",
+    "radiance": "radiance",
+}
+
 
 class RadianceRecipe(BaseModel):
     """Tuning profile for a radiance model family."""
@@ -242,6 +250,17 @@ class Recipes(BaseModel):
         )
 
 
+def recipe_engine_type(recipe: Recipe) -> str | None:
+    """The engine type a recipe names, in the registry's vocabulary.
+
+    ``None`` when the recipe names no engine or names one the registry
+    does not know.
+    """
+    if recipe.engine is None:
+        return None
+    return _TAG_ENGINE_TYPES.get(recipe.engine)
+
+
 def merge_recipes(base: Recipes, overlay: Recipes) -> Recipes:
     """Merge two recipe sets, recipe-level: overlay wins on name collision.
 
@@ -323,5 +342,6 @@ __all__ = [
     "delete_recipe_from_overlay",
     "load_overlay_recipes",
     "merge_recipes",
+    "recipe_engine_type",
     "save_recipe_to_overlay",
 ]

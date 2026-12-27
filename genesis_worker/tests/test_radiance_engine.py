@@ -9,10 +9,20 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from genesis_worker.services.llama_swap.engines.base import ModelKind, model_kind_for_file
+from genesis_worker.services.llama_swap.engines.base import (
+    Deployment,
+    DetectedFileSet,
+    EngineIdentity,
+    EngineOption,
+    EngineRenderRequest,
+    ModelKind,
+    model_kind_for_file,
+)
 from genesis_worker.services.llama_swap.engines.radiance import (
     CONTAINER_CONFIG_PATH,
+    RADIANCE_CONFIG_HASH_KEY,
     KvCacheDtype,
+    RadianceEngine,
     RadianceSettings,
     config_path_for,
     render_radiance_cmd,
@@ -258,3 +268,80 @@ def test_cmd_keeps_the_extra_docker_args() -> None:
     cmd = _cmd(extra_docker_args=("--shm-size", "16g"))
     assert "--shm-size" in cmd
     assert "16g" in cmd
+
+
+# ---------------------------------------------------------------------------
+# The module interface
+# ---------------------------------------------------------------------------
+
+
+def _render_request(settings: RadianceSettings, entry_id: str = "qwen3-8-27b-mxfp4"):
+    """A render request for one radiance model."""
+    option = EngineOption(
+        name="radiance",
+        engine_type="radiance",
+        key="radiance",
+        backend="rocm",
+        model_kinds=("rad",),
+        identity=EngineIdentity(deployment=Deployment.CONTAINER, ref=settings.image_ref),
+    )
+    return EngineRenderRequest(
+        option=option,
+        identity=option.identity,  # type: ignore[arg-type]
+        knobs={
+            "tp": settings.tp,
+            "max_model_len": settings.max_model_len,
+            "max_num_seqs": settings.max_num_seqs,
+            "kv_cache_dtype": settings.kv_cache_dtype,
+            "gpu_headroom_mib": settings.gpu_headroom_mib,
+            "extra_config": dict(settings.extra_config),
+        },
+        files=DetectedFileSet(
+            main=Path("/models/qwen3.8-27b-mxfp4.rad"),
+            filename="qwen3.8-27b-mxfp4.rad",
+            mmproj=None,
+            draft=None,
+            is_mtp=False,
+            weight_bytes=19_000_000_000,
+            model_kind=ModelKind.RAD,
+        ),
+        device=None,
+        model_kind=ModelKind.RAD,
+        extra={"settings": settings, "entry_id": entry_id},
+    )
+
+
+def test_the_module_renders_the_container_command() -> None:
+    settings = _settings()
+    command = RadianceEngine().render(_render_request(settings))
+    assert command.cmd.startswith("docker run --init --rm")
+    assert command.cmd_stop == "docker stop --time 60 ${MODEL_ID}"
+    assert command.check_endpoint == "/v1/models"
+    assert command.proxy == "http://127.0.0.1:${PORT}"
+    assert command.ttl == settings.ttl_s
+    assert command.unload_timeout_s == settings.unload_timeout_s
+    assert command.env == ()
+
+
+def test_the_module_returns_its_config_file_as_a_sidecar() -> None:
+    settings = _settings()
+    command = RadianceEngine().render(_render_request(settings))
+    assert len(command.sidecars) == 1
+    sidecar = command.sidecars[0]
+    assert sidecar.path == CONFIG_DIR / "qwen3-8-27b-mxfp4.yaml"
+    assert sidecar.hash_key == RADIANCE_CONFIG_HASH_KEY
+    document = yaml.safe_load(sidecar.content)
+    assert list(document["models"]) == ["qwen3-8-27b-mxfp4"]
+
+
+def test_the_rendered_command_matches_the_standalone_renderer() -> None:
+    """The module's command is the command the renderer produces."""
+    settings = _settings()
+    command = RadianceEngine().render(_render_request(settings))
+    expected = render_radiance_cmd(
+        settings,
+        Path("/models/qwen3.8-27b-mxfp4.rad"),
+        "/models/qwen3.8-27b-mxfp4.rad",
+        CONFIG_DIR / "qwen3-8-27b-mxfp4.yaml",
+    )
+    assert command.cmd == expected

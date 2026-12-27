@@ -709,7 +709,7 @@ configs = report.configs
 overrides_store = svc.list_overrides()
 
 for error in report.errors:
-    st.error(f"Skipped `{error.entry_id}` ({error.name}): invalid override — {error.message}")
+    st.error(f"Skipped `{error.entry_id}` ({error.name}): {error.message}")
 
 if not configs:
     st.error(

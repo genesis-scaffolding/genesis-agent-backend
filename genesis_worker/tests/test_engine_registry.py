@@ -319,7 +319,10 @@ def test_the_proxy_is_not_an_engine_option(tmp_path: Path) -> None:
 def test_the_build_options_carry_the_engine_options(tmp_path: Path) -> None:
     svc = LlamaSwapService(service_ctx(tmp_path, options={"llama_server_variant": None}))
     options = svc._build_options()  # noqa: SLF001
-    assert options.engine_options == svc.engine_options()
+    # The legacy path: the framework-managed llama-server binaries are
+    # not in play, so they do not enter the cascade.
+    assert options.engine_options == svc._generation_engine_options()  # noqa: SLF001
+    assert {option.name for option in options.engine_options} == {"radiance"}
 
 
 # ---------------------------------------------------------------------------

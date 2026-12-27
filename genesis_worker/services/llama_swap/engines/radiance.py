@@ -24,10 +24,14 @@ from .base import (
     EngineIdentity,
     EngineModule,
     EngineRenderRequest,
+    SidecarFile,
 )
 from .knobs import EngineKnob, EngineKnobSpec
 
 RADIANCE_INSTALLABLE_NAME = "radiance"
+
+# The payload key the radiance file's content hash rides under.
+RADIANCE_CONFIG_HASH_KEY = "radiance_config_hash"
 
 # Where the generated radiance file is mounted inside the container.
 CONTAINER_CONFIG_PATH = "/etc/radiance/radiance.yaml"
@@ -301,7 +305,33 @@ class RadianceEngine(EngineModule):
         )
 
     def render(self, request: EngineRenderRequest) -> EngineCommand:
-        raise NotImplementedError("radiance rendering lands with the generator delegation")
+        """The radiance container command, plus the config file it mounts."""
+        settings = request.extra.get("settings")
+        if not isinstance(settings, RadianceSettings):
+            raise TypeError("the radiance engine needs the service-level settings")
+        files = request.files
+        if files is None or files.main is None:
+            raise ValueError("the radiance engine needs the model's main file")
+        entry_id = str(request.extra.get("entry_id") or files.filename)
+        model_path = container_model_path(files.filename)
+        config_path = config_path_for(settings, entry_id)
+        config_text = render_radiance_config(settings, entry_id, model_path)
+        cmd = render_radiance_cmd(settings, files.main, model_path, config_path)
+        return EngineCommand(
+            cmd=cmd,
+            cmd_stop=f"docker stop --time {settings.stop_grace_s} ${{MODEL_ID}}",
+            check_endpoint=settings.check_endpoint,
+            proxy="http://127.0.0.1:${PORT}",
+            ttl=settings.ttl_s,
+            unload_timeout_s=settings.unload_timeout_s,
+            sidecars=(
+                SidecarFile(
+                    path=config_path,
+                    content=config_text,
+                    hash_key=RADIANCE_CONFIG_HASH_KEY,
+                ),
+            ),
+        )
 
     def agent_export(self, request: EngineRenderRequest) -> AgentModelInfo:
         max_model_len = request.knobs.get("max_model_len")
@@ -318,6 +348,7 @@ __all__ = [
     "CONTAINER_CONFIG_PATH",
     "ENGINE_MODULE",
     "KV_CACHE_DTYPE_HINTS",
+    "RADIANCE_CONFIG_HASH_KEY",
     "RADIANCE_INSTALLABLE_NAME",
     "KvCacheDtype",
     "RadianceEngine",

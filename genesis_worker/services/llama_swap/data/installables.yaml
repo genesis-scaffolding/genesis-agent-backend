@@ -38,5 +38,7 @@ installables:
     name: radiance
     label: Radiance engine (container)
     engine: radiance
+    variant: radiance
+    backend: rocm
     image: stilldeadcode/radiance
     default_tag: latest
