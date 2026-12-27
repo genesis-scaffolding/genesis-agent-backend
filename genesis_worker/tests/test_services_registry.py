@@ -179,9 +179,8 @@ def test_registry_carries_the_base_domain_into_the_declarative_service(tmp_path:
     svc = ServiceRegistry(s, adopt_published_ports=False).get("genesis-productivity")
     assert isinstance(svc, ComposeService)
     template = yaml.safe_load(svc.config.compose_template)
-    assert template["services"]["app"]["environment"]["GENESIS__NTFY__URL"] == (
-        "https://ntfy.cluster.example.com"
-    )
+    # The app resolves its own ntfy URL; the template must not set it.
+    assert "GENESIS__NTFY__URL" not in template["services"]["app"]["environment"]
 
 
 # ---------------------------------------------------------------------------
