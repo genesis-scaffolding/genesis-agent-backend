@@ -121,7 +121,7 @@ class EngineRenderRequest:
     """Everything an engine needs to render one model."""
 
     option: EngineOption
-    identity: EngineIdentity
+    identity: EngineIdentity | None = None
     knobs: Mapping[str, Any] = field(default_factory=dict)
     files: DetectedFileSet | None = None
     device: ComputeDevice | None = None
@@ -136,6 +136,10 @@ class AgentModelInfo:
     context_window: int | None = None
     has_vision: bool = False
     reasoning_vocabulary: tuple[str, ...] = ()
+    # The model's chat template refuses to think (llama-server's
+    # ``enable_thinking: false``). The exporter needs it to decide
+    # whether the model gets a thinking ladder at all.
+    thinking_disabled: bool = False
 
 
 class EngineModule(ABC):
@@ -143,6 +147,10 @@ class EngineModule(ABC):
 
     engine_type: ClassVar[str]
     model_kinds: ClassVar[tuple[str, ...]] = ()
+    # Whether the engine takes the model's device pin. The llama-server
+    # pins the device through its env; an engine that picks its own GPU
+    # (a container with its own device selection) does not.
+    accepts_device_pin: ClassVar[bool] = True
     # The acquisition kinds this engine can run. A module with no
     # host-binary deployment narrows this to the container kinds.
     acquisition_kinds: ClassVar[tuple[str, ...]] = ("github_release", "docker_image")

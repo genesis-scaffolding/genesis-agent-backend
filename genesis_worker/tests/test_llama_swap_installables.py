@@ -40,7 +40,7 @@ from genesis_worker.utils.installables import (
 @pytest.fixture(autouse=True)
 def _stub_radiance_group_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        "genesis_worker.services.llama_swap.service.resolve_group_gids",
+        "genesis_worker.services.llama_swap.engines.radiance.resolve_group_gids",
         lambda names: (),
     )
 

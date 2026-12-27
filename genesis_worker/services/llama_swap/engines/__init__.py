@@ -138,6 +138,11 @@ def engine_module_for_kind(model_kind: str) -> EngineModule | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def engine_types_for_kind(model_kind: str) -> tuple[str, ...]:
+    """The engine types that serve a model kind, in registration order."""
+    return tuple(module.engine_type for module in _REGISTRY.modules_for_kind(model_kind))
+
+
 def discovery_errors() -> Mapping[str, str]:
     """The engine modules that failed to load, and why."""
     return _REGISTRY.errors()
@@ -158,6 +163,7 @@ __all__ = [
     "engine_acquisition_kinds",
     "engine_module",
     "engine_module_for_kind",
+    "engine_types_for_kind",
     "known_engine_types",
     "register",
 ]

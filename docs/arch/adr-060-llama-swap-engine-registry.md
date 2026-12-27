@@ -454,3 +454,24 @@ implementation plan: the engine package and the registry, the record schema,
 the pure cascade, the records-layer rewrite, the knob machinery, the
 llama-server container member, the radiance migration, the UI, the tests, and
 the toolkit-side prerequisite.
+
+## Amendments
+
+**Phase 4 (the knob machinery) sharpened four points of §6.**
+
+- The knob kinds gain `path`: a knob whose value names a host path (the
+  llama-server binary) is resolved against the checkout root. The engine
+  owns the knob; the core resolves the path.
+- The cascade keeps its five layers, but a knob may declare that it does
+  not cascade to the default recipe. The knobs whose value is replaced
+  wholesale (the sampling dict) and the artefact knob do not: the
+  default recipe does not pin a binary (spec-007), and the engine's own
+  artefact outranks it.
+- A module declares whether it takes the model's device pin. The
+  llama-server does (it pins the device through its env); an engine whose
+  container picks its own GPU does not, so the host's accelerator does not
+  gate its selection.
+- The evaluated config carries the resolved knob map and its provenance,
+  not one field per engine. The config editor renders the effective
+  configuration from the module's spec, and the pi exporter reads the
+  module's `agent_export()`.

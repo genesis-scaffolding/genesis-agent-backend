@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 import yaml
-from pydantic import ValidationError
 
+from genesis_worker.services.llama_swap.engines import radiance as radiance_module
 from genesis_worker.services.llama_swap.engines.base import (
     Deployment,
     DetectedFileSet,
@@ -18,6 +18,7 @@ from genesis_worker.services.llama_swap.engines.base import (
     ModelKind,
     model_kind_for_file,
 )
+from genesis_worker.services.llama_swap.engines.knobs import validate_knobs
 from genesis_worker.services.llama_swap.engines.radiance import (
     CONTAINER_CONFIG_PATH,
     RADIANCE_CONFIG_HASH_KEY,
@@ -29,10 +30,18 @@ from genesis_worker.services.llama_swap.engines.radiance import (
     render_radiance_config,
     resolve_group_gids,
 )
-from genesis_worker.services.llama_swap.options import RadianceOptions
-from genesis_worker.services.llama_swap.recipes import RadianceRecipe
 
 CONFIG_DIR = Path("/var/lib/genesis/llama-swap/radiance")
+
+
+@pytest.fixture(autouse=True)
+def _stub_group_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The host's render groups: fixed, so the command is deterministic."""
+    monkeypatch.setattr(
+        radiance_module,
+        "resolve_group_gids",
+        lambda names: (("render", "992"), ("video", "44")),
+    )
 
 
 def _settings(**overrides: object) -> RadianceSettings:
@@ -65,20 +74,20 @@ def _cmd(**overrides: object) -> str:
     )
 
 
-def test_max_model_len_zero_is_valid_in_recipe_and_options() -> None:
-    assert RadianceRecipe(max_model_len=0).max_model_len == 0
-    assert RadianceOptions(max_model_len=0).max_model_len == 0
+def _spec():
+    return RadianceEngine().knob_spec()
+
+
+def test_max_model_len_zero_is_valid() -> None:
+    """A context of zero is the model's own training context."""
+    validate_knobs(_spec(), {"max_model_len": 0}, source="test")
 
 
 def test_tp_and_max_num_seqs_reject_zero() -> None:
-    with pytest.raises(ValidationError):
-        RadianceRecipe(tp=0)
-    with pytest.raises(ValidationError):
-        RadianceRecipe(max_num_seqs=0)
-    with pytest.raises(ValidationError):
-        RadianceOptions(tp=0)
-    with pytest.raises(ValidationError):
-        RadianceOptions(max_num_seqs=0)
+    with pytest.raises(Exception):
+        validate_knobs(_spec(), {"tp": 0}, source="test")
+    with pytest.raises(Exception):
+        validate_knobs(_spec(), {"max_num_seqs": 0}, source="test")
 
 
 def test_model_kind_for_file_detects_rad() -> None:
@@ -137,15 +146,14 @@ def test_kv_cache_dtype_vocabulary_is_the_one_radiance_serves() -> None:
 
 
 def test_kv_cache_dtype_defaults_to_i8() -> None:
-    assert RadianceOptions().kv_cache_dtype == KvCacheDtype.I8
     assert _settings().kv_cache_dtype == KvCacheDtype.I8
 
 
 def test_kv_cache_dtype_rejects_the_packed_caches() -> None:
-    with pytest.raises(ValidationError):
-        RadianceRecipe(kv_cache_dtype="fp8_v4")  # type: ignore[arg-type]
-    with pytest.raises(ValidationError):
-        RadianceOptions(kv_cache_dtype="k6_v4")  # type: ignore[arg-type]
+    with pytest.raises(Exception):
+        validate_knobs(_spec(), {"kv_cache_dtype": "fp8_v4"}, source="test")
+    with pytest.raises(Exception):
+        validate_knobs(_spec(), {"kv_cache_dtype": "k6_v4"}, source="test")
 
 
 def test_every_kv_cache_dtype_has_a_hint() -> None:
@@ -295,6 +303,14 @@ def _render_request(settings: RadianceSettings, entry_id: str = "qwen3-8-27b-mxf
             "kv_cache_dtype": settings.kv_cache_dtype,
             "gpu_headroom_mib": settings.gpu_headroom_mib,
             "extra_config": dict(settings.extra_config),
+            "container_port": settings.container_port,
+            "gpu_index": settings.gpu_index,
+            "group_names": list(settings.group_names),
+            "ttl_s": settings.ttl_s,
+            "unload_timeout_s": settings.unload_timeout_s,
+            "stop_grace_s": settings.stop_grace_s,
+            "check_endpoint": settings.check_endpoint,
+            "extra_docker_args": list(settings.extra_docker_args),
         },
         files=DetectedFileSet(
             main=Path("/models/qwen3.8-27b-mxfp4.rad"),
@@ -307,7 +323,13 @@ def _render_request(settings: RadianceSettings, entry_id: str = "qwen3-8-27b-mxf
         ),
         device=None,
         model_kind=ModelKind.RAD,
-        extra={"settings": settings, "entry_id": entry_id},
+        extra={
+            "entry_id": entry_id,
+            "deployment": {
+                "image_ref": settings.image_ref,
+                "config_dir": settings.config_dir,
+            },
+        },
     )
 
 

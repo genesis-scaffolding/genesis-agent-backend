@@ -13,83 +13,82 @@
 #   entries (e.g. qwen3.6-thinking + qwen3.6-instruct both match "qwen3.6").
 #
 # engine:                    (optional)
-#   Engine this recipe serves: "llama_server" or "radiance". Omit it to let
-#   the recipe apply to either engine. Engine-specific candidates are filtered
-#   before the longest-match rule.
+#   The engine type this recipe configures: "llama-server" or "radiance".
+#   A tagged recipe applies only to the model kinds its engine serves; the
+#   engine's own spec validates its knobs, so a typo is an error. Omit the
+#   tag to let the recipe apply to either engine — its knobs then reach only
+#   the engines that declare them.
 #
-# extra_flags:               (optional; cascades from default)
-#   List of arbitrary strings appended verbatim to the llama-server cmd line.
-#   Each item is emitted as a separate line with a trailing `\`.
-#   Example: ["--threads 8", "--some-undocumented-flag"]
-#   Use this as an escape hatch for flags not yet exposed in the UI.
+# knobs:                     (optional)
+#   The engine's knobs. The keys are the knob names the engine declares;
+#   the values are in the engine's own vocabulary. The llama-server knobs:
 #
-# binary:                    (optional; cascades from default)
-#   Path to llama-server. Absolute paths used as-is; relative paths resolved
-#   against the repo root.
+#     binary:                (optional)
+#       Path to llama-server. Absolute paths used as-is; relative paths
+#       resolved against the repo root. The escape hatch for a fork.
+#     sampling:              (optional)
+#       Dict of sampling knobs. Recognised keys (any subset): temp, top_p,
+#       top_k, min_p, presence_penalty, repeat_penalty. Each is emitted as
+#       `--<flag> <value>`. The recipe's whole sampling dict REPLACES the
+#       default's — there's no field-level merge. So if you set sampling,
+#       include all the knobs you want, not just the ones you want to
+#       override. It does not inherit the default's sampling.
+#     chat_template_file:    (optional)
+#       Path to a Jinja chat template file. Relative paths resolve against
+#       the bundled recipes directory. Overrides --jinja. Used by gemma-4
+#       recipes (Unsloth's Qwen3 templates work with --jinja).
+#     chat_template_kwargs:  (optional)
+#       Dict of kwargs passed as --chat-template-kwargs JSON. Used by Qwen3
+#       recipes for `preserve_thinking: true` / `enable_thinking: false`.
+#     parallel:              (optional; cascades from default)
+#       Number of parallel slots. Usually 1.
+#     spec:                  (optional)
+#       MTP speculative decoding config. Example:
+#         spec: {type: draft-mtp, n_max: 2, p_min: 0.75}
+#       Only applied if the model actually has MTP (embedded or as a
+#       separate mtp-*.gguf piece in the catalog).
+#     kv_cache:              (optional)
+#       Explicit KV cache dtype. "q8_0" or "q4_0". When set, ALWAYS emits
+#       -ctk/-ctv regardless of weight size, bypassing the auto-threshold.
+#       Use this to force q8_0 KV on a specific recipe (e.g. for tight VRAM).
+#     mmproj_offload:        (optional)
+#       Boolean. true = always emit --no-mmproj-offload (keep vision tower in
+#       RAM); false = never emit (keep on GPU). Unset = use the auto-threshold
+#       based on weight size (the service's KV_QUANT_OVER /
+#       MMPROJ_OFFLOAD_OVER options).
+#     ctx_min:               (optional; cascades from default; default 131072)
+#       Floor for llama.cpp's --fit-ctx. Recipes can raise the floor (Bonsai
+#       uses 150000 to keep ctx from dropping below its tuning point). Setting
+#       ctx_min lower than default doesn't override the default; the floor is
+#       always at least the default unless you also change the default.
+#     ctx_size:              (optional; cascades from default; unset by default)
+#       Hard cap for llama.cpp's -c (context size). Set this after fitting the
+#       model to available VRAM — the actual ctx the model can hold, not a
+#       floor. When both --fit-ctx (min) and -c (cap) are present on the
+#       resolved cmd, -c wins for the pi-agent contextWindow export. Omit to
+#       let llama-server auto-size.
+#     reasoning_budget:      (optional; cascades from default)
+#       Token cap on a single reasoning/thinking block. -1 is unrestricted
+#       (llama.cpp default), 0 forces the model to skip thinking entirely,
+#       N>0 caps thinking to N tokens. Once the cap is hit, llama.cpp forces
+#       the end-of-thinking tag (e.g. </think>) and resumes normal sampling.
+#       The chat template must advertise start/end reasoning sequences for
+#       the budget sampler to activate; Qwen3.6 and Gemma4 do, Bonsai and
+#       Ornith do not. Use this on families that occasionally runaway-think.
+#       See the "Reasoning budget" section below.
+#     reasoning_budget_message: (optional; cascades from default)
+#       Short prompt injected just before the forced end-of-thinking tag when
+#       the budget is hit (e.g. "Final answer:"). Only emitted when non-empty.
+#       Models trained with reasoning budget tolerate a short injected phrase.
+#     extra_flags:           (optional; cascades from default)
+#       List of arbitrary strings appended verbatim to the llama-server cmd line.
+#       Each item is emitted as a separate line with a trailing `\`.
+#       Example: ["--threads 8", "--some-undocumented-flag"]
+#       Use this as an escape hatch for flags not yet exposed in the UI.
 #
-# sampling:                  (optional; cascades from default)
-#   Dict of sampling knobs. Recognised keys (any subset):
-#     temp, top_p, top_k, min_p, presence_penalty, repeat_penalty.
-#   Each is emitted as `--<flag> <value>`. The recipe's whole sampling dict
-#   REPLACES the default's — there's no field-level merge. So if you set
-#   sampling, include all the knobs you want, not just the ones you want
-#   to override.
-#
-# chat_template_file:        (optional)
-#   Path to a Jinja chat template file. Overrides --jinja. Used by gemma-4
-#   recipes (Unsloth's Qwen3 templates work with --jinja).
-#
-# chat_template_kwargs:      (optional)
-#   Dict of kwargs passed as --chat-template-kwargs JSON. Used by Qwen3
-#   recipes for `preserve_thinking: true` / `enable_thinking: false`.
-#
-# parallel:                  (optional; cascades from default)
-#   Number of parallel slots. Usually 1.
-#
-# spec:                      (optional)
-#   MTP speculative decoding config. Example:
-#     spec: {type: draft-mtp, n_max: 2, p_min: 0.75}
-#   Only applied if the model actually has MTP (embedded or as a
-#   separate mtp-*.gguf piece in the catalog).
-#
-# kv_cache:                  (optional)
-#   Explicit KV cache dtype. "q8_0" or "q4_0". When set, ALWAYS emits
-#   -ctk/-ctv regardless of weight size, bypassing the auto-threshold.
-#   Use this to force q8_0 KV on a specific recipe (e.g. for tight VRAM).
-#
-# mmproj_offload:            (optional)
-#   Boolean. true = always emit --no-mmproj-offload (keep vision tower in
-#   RAM); false = never emit (keep on GPU). Unset = use the auto-threshold
-#   based on weight size (KV_QUANT_OVER / MMPROJ_OFFLOAD_OVER constants in
-#   bin/build-config.py).
-#
-# ctx_min:                   (optional; cascades from default; default 131072)
-#   Floor for llama.cpp's --fit-ctx. Recipes can raise the floor (Bonsai
-#   uses 150000 to keep ctx from dropping below its tuning point). Setting
-#   ctx_min lower than default doesn't override the default; the floor is
-#   always at least the default unless you also change the default.
-#
-# ctx_size:                  (optional; cascades from default; unset by default)
-#   Hard cap for llama.cpp's -c (context size). Set this after fitting the
-#   model to available VRAM — the actual ctx the model can hold, not a
-#   floor. When both --fit-ctx (min) and -c (cap) are present on the
-#   resolved cmd, -c wins for the pi-agent contextWindow export. Omit to
-#   let llama-server auto-size.
-#
-# reasoning_budget:          (optional; cascades from default)
-#   Token cap on a single reasoning/thinking block. -1 is unrestricted
-#   (llama.cpp default), 0 forces the model to skip thinking entirely,
-#   N>0 caps thinking to N tokens. Once the cap is hit, llama.cpp forces
-#   the end-of-thinking tag (e.g. </think>) and resumes normal sampling.
-#   The chat template must advertise start/end reasoning sequences for
-#   the budget sampler to activate; Qwen3.6 and Gemma4 do, Bonsai and
-#   Ornith do not. Use this on families that occasionally runaway-think.
-#   See the "Reasoning budget" section below.
-#
-# reasoning_budget_message:  (optional; cascades from default)
-#   Short prompt injected just before the forced end-of-thinking tag when
-#   the budget is hit (e.g. "Final answer:"). Only emitted when non-empty.
-#   Models trained with reasoning budget tolerate a short injected phrase.
+#   The radiance knobs: tp, max_model_len, max_num_seqs, kv_cache_dtype,
+#   gpu_headroom_mib, ttl_s, unload_timeout_s, stop_grace_s, check_endpoint,
+#   extra_docker_args, extra_config.
 #
 # reasoning_effort:          (optional; cascades from default)
 #   The reasoning_effort values the model's chat template accepts, e.g.
@@ -99,6 +98,9 @@
 #   vocabulary applies (export_pi_config.DEFAULT_REASONING_VOCABULARY:
 #   off, low, high, xhigh). Recorded by declaration (this file or a
 #   per-model override), never by probing.
+#
+# device:                    (optional; cascades from default)
+#   Pin a compute device for the model's models (ADR-039).
 #
 # ============================================================================
 # Reasoning budget
@@ -123,13 +125,14 @@
 # Resolution order (per field)
 # ============================================================================
 #
-# Most fields cascade: recipe value -> default recipe value -> hardcoded
-# fallback (or omitted entirely if neither has it).
+# Most fields cascade: override -> recipe -> default recipe -> service ->
+# computed (the engine's own fallback).
 #
-# `binary` is special: recipe -> CLI --binary -> default recipe -> hardcoded.
+# `binary` is special: the engine's own binary outranks the default
+# recipe, so the default recipe does not pin a binary (spec-007).
 #
 # `mmproj_offload` has three states:
-#   recipe.mmproj_offload (True/False) -> default.mmproj_offload ->
+#   recipe.knobs.mmproj_offload (True/False) -> default.knobs.mmproj_offload ->
 #   threshold-based auto (weight_bytes > MMPROJ_OFFLOAD_OVER).
 #
 # `kv_cache` is a string ("q8_0"/"q4_0") or unset. When unset, falls back
@@ -144,37 +147,40 @@
 #
 #   qwen3.6-27b:
 #     match: "qwen3.6-27b"   # shadows qwen3.6 (because "qwen3.6" ⊂ "qwen3.6-27b")
-#     # Sampling inherits from default unless overridden here.
-#     kv_cache: q8_0          # always-on q8_0 KV (was threshold-gated)
-#     mmproj_offload: true    # always offload mmproj (was threshold-gated)
+#     knobs:
+#       kv_cache: q8_0          # always-on q8_0 KV (was threshold-gated)
+#       mmproj_offload: true    # always offload mmproj (was threshold-gated)
 #
 # Force q4_0 KV on a specific model and never offload mmproj:
 #
 #   myweirdmodel:
 #     match: "myweirdmodel"
-#     kv_cache: q4_0
-#     mmproj_offload: false
+#     knobs:
+#       kv_cache: q4_0
+#       mmproj_offload: false
 #
 # Disable a feature that was inherited from default:
 #
 #   lightmodel:
 #     match: "lightmodel"
-#     kv_cache: q4_0          # explicit -- no longer threshold-gated
+#     knobs:
+#       kv_cache: q4_0          # explicit -- no longer threshold-gated
 # ============================================================================
 
 recipes:
 
   # ---------------------------------------------------------------------
   # default: applied when no family recipe matches; also the source of
-  # cascaded defaults for any field a recipe omits.
+  # cascaded defaults for any knob a recipe omits.
   # ---------------------------------------------------------------------
   default:
-    ctx_min: 131072                   # 128k floor for --fit-ctx (2^17)
-    parallel: 1
-    sampling:
-      temp: 0.8
-      top_p: 0.95
-      top_k: 40
+    knobs:
+      ctx_min: 131072                   # 128k floor for --fit-ctx (2^17)
+      parallel: 1
+      sampling:
+        temp: 0.8
+        top_p: 0.95
+        top_k: 40
 
   # ---------------------------------------------------------------------
   # Qwen3.6 — emit both thinking and instruct variants per model.
@@ -183,38 +189,40 @@ recipes:
   # ---------------------------------------------------------------------
   qwen3.6-thinking:
     match: "qwen3.6"
-    engine: llama_server
-    sampling:
-      temp: 1.0
-      top_p: 0.95
-      top_k: 20
-      min_p: 0.0
-      presence_penalty: 0.0
-      repeat_penalty: 1.0
-    chat_template_kwargs:
-      preserve_thinking: true
-    spec:
-      type: draft-mtp
-      n_max: 2
-    reasoning_budget: 12288
-    reasoning_budget_message: "Final answer:"
+    engine: llama-server
+    knobs:
+      sampling:
+        temp: 1.0
+        top_p: 0.95
+        top_k: 20
+        min_p: 0.0
+        presence_penalty: 0.0
+        repeat_penalty: 1.0
+      chat_template_kwargs:
+        preserve_thinking: true
+      spec:
+        type: draft-mtp
+        n_max: 2
+      reasoning_budget: 12288
+      reasoning_budget_message: "Final answer:"
 
   qwen3.6-instruct:
     match: "qwen3.6"
-    engine: llama_server
-    sampling:
-      temp: 0.7
-      top_p: 0.8
-      top_k: 20
-      presence_penalty: 1.5
-      min_p: 0.0
-    chat_template_kwargs:
-      enable_thinking: false
-    spec:
-      type: draft-mtp
-      n_max: 2
-      p_min: 0.75
-    reasoning_budget: 0
+    engine: llama-server
+    knobs:
+      sampling:
+        temp: 0.7
+        top_p: 0.8
+        top_k: 20
+        presence_penalty: 1.5
+        min_p: 0.0
+      chat_template_kwargs:
+        enable_thinking: false
+      spec:
+        type: draft-mtp
+        n_max: 2
+        p_min: 0.75
+      reasoning_budget: 0
 
   # ---------------------------------------------------------------------
   # Qwen3.6 27B variant — shadows qwen3.6 for any model with "qwen3.6-27b"
@@ -225,42 +233,44 @@ recipes:
   # ---------------------------------------------------------------------
   qwen3.6-27b-thinking:
     match: "qwen3.6-27b"
-    engine: llama_server
-    sampling:
-      temp: 1.0
-      top_p: 0.95
-      top_k: 20
-      min_p: 0.0
-      presence_penalty: 0.0
-      repeat_penalty: 1.0
-    chat_template_kwargs:
-      preserve_thinking: true
-    spec:
-      type: draft-mtp
-      n_max: 2
-    kv_cache: q8_0
-    mmproj_offload: true
-    reasoning_budget: 16384
-    reasoning_budget_message: "Final answer:"
+    engine: llama-server
+    knobs:
+      sampling:
+        temp: 1.0
+        top_p: 0.95
+        top_k: 20
+        min_p: 0.0
+        presence_penalty: 0.0
+        repeat_penalty: 1.0
+      chat_template_kwargs:
+        preserve_thinking: true
+      spec:
+        type: draft-mtp
+        n_max: 2
+      kv_cache: q8_0
+      mmproj_offload: true
+      reasoning_budget: 16384
+      reasoning_budget_message: "Final answer:"
 
   qwen3.6-27b-instruct:
     match: "qwen3.6-27b"
-    engine: llama_server
-    sampling:
-      temp: 0.7
-      top_p: 0.8
-      top_k: 20
-      presence_penalty: 1.5
-      min_p: 0.0
-    chat_template_kwargs:
-      enable_thinking: false
-    spec:
-      type: draft-mtp
-      n_max: 2
-      p_min: 0.75
-    kv_cache: q8_0
-    mmproj_offload: true
-    reasoning_budget: 0
+    engine: llama-server
+    knobs:
+      sampling:
+        temp: 0.7
+        top_p: 0.8
+        top_k: 20
+        presence_penalty: 1.5
+        min_p: 0.0
+      chat_template_kwargs:
+        enable_thinking: false
+      spec:
+        type: draft-mtp
+        n_max: 2
+        p_min: 0.75
+      kv_cache: q8_0
+      mmproj_offload: true
+      reasoning_budget: 0
 
   # ---------------------------------------------------------------------
   # Qwen3.6-27B-uncensored-heretic variant — shadows qwen3.6-27b for any
@@ -268,44 +278,46 @@ recipes:
   # ---------------------------------------------------------------------
   qwen3.6-27b-uncensored-heretic-thinking:
     match: "qwen3.6-27b-uncensored-heretic"
-    engine: llama_server
-    sampling:
-      temp: 1.0
-      top_p: 0.95
-      top_k: 20
-      min_p: 0.0
-      presence_penalty: 0.0
-      repeat_penalty: 1.0
-    chat_template_kwargs:
-      preserve_thinking: true
-    spec:
-      type: draft-mtp
-      n_max: 2
-    kv_cache: q4_0
-    mmproj_offload: true
-    ctx_min: 40960
-    reasoning_budget: 16384
-    reasoning_budget_message: "Final answer:"
+    engine: llama-server
+    knobs:
+      sampling:
+        temp: 1.0
+        top_p: 0.95
+        top_k: 20
+        min_p: 0.0
+        presence_penalty: 0.0
+        repeat_penalty: 1.0
+      chat_template_kwargs:
+        preserve_thinking: true
+      spec:
+        type: draft-mtp
+        n_max: 2
+      kv_cache: q4_0
+      mmproj_offload: true
+      ctx_min: 40960
+      reasoning_budget: 16384
+      reasoning_budget_message: "Final answer:"
 
   qwen3.6-27b-uncensored-heretic-instruct:
     match: "qwen3.6-27b-uncensored-heretic"
-    engine: llama_server
-    sampling:
-      temp: 0.7
-      top_p: 0.8
-      top_k: 20
-      presence_penalty: 1.5
-      min_p: 0.0
-    chat_template_kwargs:
-      enable_thinking: false
-    spec:
-      type: draft-mtp
-      n_max: 2
-      p_min: 0.75
-    kv_cache: q4_0
-    mmproj_offload: true
-    ctx_min: 40960
-    reasoning_budget: 0
+    engine: llama-server
+    knobs:
+      sampling:
+        temp: 0.7
+        top_p: 0.8
+        top_k: 20
+        presence_penalty: 1.5
+        min_p: 0.0
+      chat_template_kwargs:
+        enable_thinking: false
+      spec:
+        type: draft-mtp
+        n_max: 2
+        p_min: 0.75
+      kv_cache: q4_0
+      mmproj_offload: true
+      ctx_min: 40960
+      reasoning_budget: 0
 
   # ---------------------------------------------------------------------
   # Qwen3.8 27B — four use-case variants. All share match
@@ -320,79 +332,83 @@ recipes:
   # ---------------------------------------------------------------------
   qwen-3.8-27b-assistant:
     match: "qwen-3.8-27b"
-    engine: llama_server
-    sampling:
-      temp: 0.7
-      top_p: 0.8
-      top_k: 20
-      presence_penalty: 1.5
-      min_p: 0.0
-    chat_template_kwargs:
-      enable_thinking: false
-    kv_cache: q8_0
-    mmproj_offload: false
-    ctx_min: 65536
-    reasoning_budget: 0
+    engine: llama-server
+    knobs:
+      sampling:
+        temp: 0.7
+        top_p: 0.8
+        top_k: 20
+        presence_penalty: 1.5
+        min_p: 0.0
+      chat_template_kwargs:
+        enable_thinking: false
+      kv_cache: q8_0
+      mmproj_offload: false
+      ctx_min: 65536
+      reasoning_budget: 0
 
   qwen-3.8-27b-agent-fast:
     match: "qwen-3.8-27b"
-    engine: llama_server
-    sampling:
-      temp: 1.0
-      top_p: 0.95
-      top_k: 20
-      min_p: 0.0
-      presence_penalty: 0.0
-      repeat_penalty: 1.0
-    chat_template_kwargs:
-      preserve_thinking: true
-      reasoning_effort: medium
-    spec:
-      type: draft-mtp
-      n_max: 2
-    kv_cache: q8_0
-    mmproj_offload: true
-    ctx_min: 32768
-    reasoning_budget: 16384
-    reasoning_budget_message: "Final answer:"
+    engine: llama-server
+    knobs:
+      sampling:
+        temp: 1.0
+        top_p: 0.95
+        top_k: 20
+        min_p: 0.0
+        presence_penalty: 0.0
+        repeat_penalty: 1.0
+      chat_template_kwargs:
+        preserve_thinking: true
+        reasoning_effort: medium
+      spec:
+        type: draft-mtp
+        n_max: 2
+      kv_cache: q8_0
+      mmproj_offload: true
+      ctx_min: 32768
+      reasoning_budget: 16384
+      reasoning_budget_message: "Final answer:"
 
   qwen-3.8-27b-agent-long:
     match: "qwen-3.8-27b"
-    engine: llama_server
-    sampling:
-      temp: 1.0
-      top_p: 0.95
-      top_k: 20
-      min_p: 0.0
-      presence_penalty: 0.0
-      repeat_penalty: 1.0
-    chat_template_kwargs:
-      preserve_thinking: true
-      reasoning_effort: medium
-    kv_cache: q8_0
-    mmproj_offload: true
-    ctx_min: 98304
-    reasoning_budget: 16384
-    reasoning_budget_message: "Final answer:"
+    engine: llama-server
+    knobs:
+      sampling:
+        temp: 1.0
+        top_p: 0.95
+        top_k: 20
+        min_p: 0.0
+        presence_penalty: 0.0
+        repeat_penalty: 1.0
+      chat_template_kwargs:
+        preserve_thinking: true
+        reasoning_effort: medium
+      kv_cache: q8_0
+      mmproj_offload: true
+      ctx_min: 98304
+      reasoning_budget: 16384
+      reasoning_budget_message: "Final answer:"
 
   qwen-3.8-27b-agent-xhigh:
     match: "qwen-3.8-27b"
-    engine: llama_server
-    sampling:
-      temp: 1.0
-      top_p: 0.95
-      top_k: 20
-      min_p: 0.0
-      presence_penalty: 0.0
-      repeat_penalty: 1.0
-    chat_template_kwargs:
-      preserve_thinking: true
-      reasoning_effort: xhigh
-    kv_cache: q8_0
-    mmproj_offload: true
-    ctx_min: 98304
-    reasoning_budget: 16384
-    reasoning_budget_message: "Final answer:"
+    engine: llama-server
+    knobs:
+      sampling:
+        temp: 1.0
+        top_p: 0.95
+        top_k: 20
+        min_p: 0.0
+        presence_penalty: 0.0
+        repeat_penalty: 1.0
+      chat_template_kwargs:
+        preserve_thinking: true
+        reasoning_effort: xhigh
+      kv_cache: q8_0
+      mmproj_offload: true
+      ctx_min: 98304
+      reasoning_budget: 16384
+      reasoning_budget_message: "Final answer:"
 
   # ---------------------------------------------------------------------
   # Gemma 4 — all gemma-4-* quants share this. (Add gemma4-12b /
@@ -401,57 +417,61 @@ recipes:
   # ---------------------------------------------------------------------
   gemma4:
     match: "gemma4"
-    engine: llama_server
-    sampling:
-      temp: 1.0
-      top_p: 0.95
-      top_k: 64
-    chat_template_file: gemma-4-chat-template.jinja
-    spec:
-      type: draft-mtp
-      n_max: 2
-    reasoning_budget: 8192
-    reasoning_budget_message: "Final answer:"
+    engine: llama-server
+    knobs:
+      sampling:
+        temp: 1.0
+        top_p: 0.95
+        top_k: 64
+      chat_template_file: gemma-4-chat-template.jinja
+      spec:
+        type: draft-mtp
+        n_max: 2
+      reasoning_budget: 8192
+      reasoning_budget_message: "Final answer:"
 
   # ---------------------------------------------------------------------
   # Ornith — small text-only reasoning model. Inherits all the rest.
   # ---------------------------------------------------------------------
   ornith:
     match: "ornith"
-    engine: llama_server
-    sampling:
-      temp: 0.6
-      top_p: 0.95
-      top_k: 20
+    engine: llama-server
+    knobs:
+      sampling:
+        temp: 0.6
+        top_p: 0.95
+        top_k: 20
 
   # ---------------------------------------------------------------------
   # Bonsai — ternary Q2_0, tight on 16 GB; force q8_0 KV + 150k ctx floor.
   # Inherits parallel from default.
   # ---------------------------------------------------------------------
   bonsai:
-    binary: "vendor/prism-llama.cpp/build/bin/llama-server"   # PrismML fork; ternary Q2_0 needs custom kernels
     match: "bonsai"
-    engine: llama_server
-    sampling:
-      temp: 0.7
-      top_p: 0.95
-      top_k: 20
-    kv_cache: q8_0
-    ctx_min: 150000
+    engine: llama-server
+    knobs:
+      binary: "vendor/prism-llama.cpp/build/bin/llama-server"  # PrismML fork; ternary Q2_0 needs custom kernels
+      sampling:
+        temp: 0.7
+        top_p: 0.95
+        top_k: 20
+      kv_cache: q8_0
+      ctx_min: 150000
 
   # ---------------------------------------------------------------------
   # Rocinante XL — user-provided settings.
   # ---------------------------------------------------------------------
   rocinante-xl:
     match: "rocinante-xl"
-    engine: llama_server
-    sampling:
-      temp: 0.75
-      top_p: 0.92
-      top_k: 100
-      repeat_penalty: 1.05
-    ctx_min: 16384
-    kv_cache: q8_0
+    engine: llama-server
+    knobs:
+      sampling:
+        temp: 0.75
+        top_p: 0.92
+        top_k: 100
+        repeat_penalty: 1.05
+      ctx_min: 16384
+      kv_cache: q8_0
 
   # ---------------------------------------------------------------------
   # LFM2 — LiquidAI LFM2.5 series. Recommended params: temp 0.1, top_k 50,
@@ -462,14 +482,15 @@ recipes:
   # ---------------------------------------------------------------------
   lfm2:
     match: "lfm2"
-    engine: llama_server
-    sampling:
-      temp: 0.1
-      top_k: 50
-      repeat_penalty: 1.1
-    ctx_min: 131072
-    reasoning_budget: 4096
-    reasoning_budget_message: "Final answer:"
+    engine: llama-server
+    knobs:
+      sampling:
+        temp: 0.1
+        top_k: 50
+        repeat_penalty: 1.1
+      ctx_min: 131072
+      reasoning_budget: 4096
+      reasoning_budget_message: "Final answer:"
 
   # ---------------------------------------------------------------------
   # Muse Glimmer — Meta's model. Recommended params: temp 1.0, top_p 0.95,
@@ -477,12 +498,13 @@ recipes:
   # ---------------------------------------------------------------------
   muse-glimmer:
     match: "muse-glimmer"
-    engine: llama_server
-    sampling:
-      temp: 1.0
-      top_p: 0.95
-      top_k: 64
-    ctx_min: 40960
+    engine: llama-server
+    knobs:
+      sampling:
+        temp: 1.0
+        top_p: 0.95
+        top_k: 64
+      ctx_min: 40960
 
   # ---------------------------------------------------------------------
   # Qwen radiance family — qwen 3.8 27B and qwen 4 35B (and any future
@@ -513,7 +535,7 @@ recipes:
   radiance-qwen3-8-27b-mxfp4:
     match: "qwen3.8-27b-mxfp4"
     engine: radiance
-    radiance:
+    knobs:
       tp: 1
       max_model_len: 32768
       max_num_seqs: 8

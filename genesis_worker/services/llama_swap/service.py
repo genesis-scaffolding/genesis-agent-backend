@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from pydantic import ValidationError
 
@@ -37,7 +38,8 @@ from .engines import (
     engine_module,
 )
 from .engines.base import EngineOption, ModelKind
-from .engines.radiance import RADIANCE_INSTALLABLE_NAME, RadianceSettings, resolve_group_gids
+from .engines.radiance import RADIANCE_INSTALLABLE_NAME
+from .engines.selection import select_engine_option
 from .export_pi_config import build_provider_from_configs, write_models_json
 from .generate_config import (
     BuildOptions,
@@ -80,6 +82,11 @@ class LlamaSwapService(InferenceService):
             opts = LlamaSwapOptions(**clean_options)
             self._installable_records_error = str(exc)
         self._options = opts
+        self._deprecations: list[str] = []
+        if "radiance" in ctx.options:
+            self._deprecations.append(
+                "the 'radiance' option slice is deprecated; use 'engines.radiance' instead"
+            )
 
         self._config_path = opts.config_path or ctx.data_dir / "config.yaml"
         self._bundled_recipes_path = BUNDLED_RECIPES_PATH
@@ -216,6 +223,27 @@ class LlamaSwapService(InferenceService):
     @property
     def installable_records_error(self) -> str | None:
         return self._installable_records_error
+
+    @property
+    def option_deprecations(self) -> tuple[str, ...]:
+        """The option settings that are deprecated, and what replaces them."""
+        return tuple(self._deprecations)
+
+    def engine_install_hint(self) -> str | None:
+        """What to install when no engine option serves this host.
+
+        The cascade names the option the hardware wants; the message says
+        to install it via the Binaries page.
+        """
+        selection = select_engine_option(
+            model_kind=ModelKind.GGUF.value,
+            options=self.engine_options(),
+            device=self.effective_default_device,
+            override_key=None,
+            recipe_type=None,
+            service_keys={},
+        )
+        return selection.error
 
     def set_installable_records(self, user_records: list[InstallableRecord]) -> None:
         """Replace the in-memory user records and rebuild the installables."""
@@ -442,29 +470,7 @@ class LlamaSwapService(InferenceService):
         restarting the worker.
         """
         self._require_installed_engine()
-        image_ref = self.radiance_image_ref()
-        radiance: RadianceSettings | None = None
-        if image_ref is not None:
-            radiance_options = self._options.radiance
-            radiance = RadianceSettings(
-                image_ref=image_ref,
-                container_port=radiance_options.container_port,
-                gpu_index=radiance_options.gpu_index,
-                group_names=tuple(radiance_options.group_names),
-                group_gids=resolve_group_gids(radiance_options.group_names),
-                tp=radiance_options.tp,
-                max_model_len=radiance_options.max_model_len,
-                max_num_seqs=radiance_options.max_num_seqs,
-                kv_cache_dtype=radiance_options.kv_cache_dtype,
-                gpu_headroom_mib=radiance_options.gpu_headroom_mib,
-                ttl_s=radiance_options.ttl_s,
-                unload_timeout_s=radiance_options.unload_timeout_s,
-                stop_grace_s=radiance_options.stop_grace_s,
-                check_endpoint=radiance_options.check_endpoint,
-                extra_docker_args=tuple(radiance_options.extra_docker_args),
-                extra_config=dict(radiance_options.extra_config),
-                config_dir=self._config_path.parent / "radiance",
-            )
+        self._require_known_engine_keys()
         return BuildOptions(
             repo_root=self._ctx.repo_root,
             kv_quant_over=self._options.kv_quant_over_bytes,
@@ -473,28 +479,47 @@ class LlamaSwapService(InferenceService):
             engine_options=self._generation_engine_options(),
             device=self.effective_default_device,
             service_engine_keys=self._service_engine_keys(),
-            engine_knobs={},
+            engine_knobs=self._options.engines,
+            engine_extra=self._engine_extra(),
             hardcoded_flags=(
                 tuple(self._options.hardcoded_flags)
                 if self._options.hardcoded_flags is not None
                 else None
             ),
-            radiance=radiance,
             health_check_timeout_s=self._options.health_check_timeout_s,
         )
+
+    def _engine_extra(self) -> dict[str, dict[str, Any]]:
+        """The per-engine-type context the service supplies.
+
+        The radiance engine needs the image it runs and the directory its
+        config file is written to; the engine owns the rest.
+        """
+        image_ref = self.radiance_image_ref()
+        if image_ref is None:
+            return {}
+        return {
+            "radiance": {
+                "image_ref": image_ref,
+                "config_dir": self._config_path.parent / "radiance",
+            }
+        }
 
     def _service_engine_keys(self) -> dict[str, str]:
         """The service-level engine choice, per model kind.
 
-        The variant setting names the selection key for GGUF models.
-        ``auto`` leaves the choice to the cascade (the hardware
-        affinity decides); the legacy path names no engine option at
-        all — the operator's own hand-built binary is not one of them.
+        The option slice names the selection key per kind ("for GGUF
+        models I want the CUDA build"). The legacy variant setting fills
+        the GGUF kind when the slice does not name it; ``auto`` leaves the
+        choice to the cascade (the hardware affinity decides), and the
+        legacy path names no engine option at all — the operator's own
+        hand-built binary is not one of them.
         """
-        variant = self.llama_server_variant
-        if variant is None or variant == "auto":
-            return {}
-        return {ModelKind.GGUF.value: variant}
+        keys = dict(self._options.service_engine_keys)
+        variant = self._options.llama_server_variant
+        if variant not in (None, "auto"):
+            keys.setdefault(ModelKind.GGUF.value, variant)
+        return keys
 
     def _generation_engine_options(self) -> tuple[EngineOption, ...]:
         """The engine options the config generator may choose from.
@@ -532,6 +557,16 @@ class LlamaSwapService(InferenceService):
             raise RuntimeError(
                 f"the {variant} record declares no engine type — set it via the Binaries page"
             )
+
+    def _require_known_engine_keys(self) -> None:
+        """The service-level engine choice must name an engine option."""
+        known = {option.key for option in self._generation_engine_options()}
+        for kind, key in self._options.service_engine_keys.items():
+            if key not in known:
+                raise RuntimeError(
+                    f"the service engine choice {key!r} for {kind} models names no engine option — "
+                    "set it via the Binaries page"
+                )
 
     def is_ready_to_serve(self) -> bool:
         """True iff a llama-server binary is reachable for config generation.

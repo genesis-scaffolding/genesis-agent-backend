@@ -65,6 +65,9 @@ with st.container(border=True):
     st.markdown(f"`{config_path}`")
     last_gen = svc.last_generated_at()
 
+    for deprecation in svc.option_deprecations:
+        st.warning(deprecation)
+
     if config_path.exists():
         if last_gen:
             st.write(f"✓ generated {last_gen}")

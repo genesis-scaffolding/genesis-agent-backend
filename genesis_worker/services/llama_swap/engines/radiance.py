@@ -9,7 +9,7 @@ from __future__ import annotations
 import shlex
 import subprocess
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -17,9 +17,10 @@ from typing import Any
 import yaml
 
 from ....contracts import ServiceInstall
-from ....utils.installables import InstallableRecord
+from ....utils.installables import DockerImageRecord, InstallableRecord
 from .base import (
     AgentModelInfo,
+    Deployment,
     EngineCommand,
     EngineIdentity,
     EngineModule,
@@ -76,6 +77,37 @@ KV_CACHE_DTYPE_HINTS: dict[KvCacheDtype, str] = {
         "general 8-bit cache: Qwen3.8 does not serve it."
     ),
 }
+
+# The knobs that map onto a deployment setting. The rest of the settings
+# (the image, the render groups, the config directory) are the host's,
+# not the operator's.
+_SETTING_KNOBS: tuple[str, ...] = (
+    "container_port",
+    "gpu_index",
+    "group_names",
+    "tp",
+    "max_model_len",
+    "max_num_seqs",
+    "kv_cache_dtype",
+    "gpu_headroom_mib",
+    "ttl_s",
+    "unload_timeout_s",
+    "stop_grace_s",
+    "check_endpoint",
+    "extra_docker_args",
+    "extra_config",
+)
+
+
+def _coerce_setting(name: str, value: Any) -> Any:
+    """The knob value as the setting field wants it."""
+    if name == "kv_cache_dtype":
+        return KvCacheDtype(str(value))
+    if name in ("group_names", "extra_docker_args"):
+        return tuple(value)
+    if name == "extra_config":
+        return dict(value)
+    return value
 
 
 @dataclass(frozen=True)
@@ -212,16 +244,31 @@ class RadianceEngine(EngineModule):
     model_kinds = ("rad",)
     # Radiance has no host-binary deployment.
     acquisition_kinds = ("docker_image",)
+    # The container picks its own GPU (ROCR_VISIBLE_DEVICES), so the
+    # model's device pin does not apply.
+    accepts_device_pin = False
 
     def resolve_identity(
         self,
         record: InstallableRecord,
         installable: ServiceInstall | None,
     ) -> EngineIdentity | None:
-        """The image radiance runs, or None: it has no binary form."""
-        if record.kind != "docker_image":
+        """The image radiance runs, or None: it has no binary form.
+
+        The image ref is the record's, so it is known before the image is
+        pulled: the container pulls it on first start. The installed tag
+        wins when one is recorded.
+        """
+        if not isinstance(record, DockerImageRecord):
             return None
-        return super().resolve_identity(record, installable)
+        if installable is None:
+            return None
+        tag = installable.installed_version() or record.default_tag
+        return EngineIdentity(
+            deployment=Deployment.CONTAINER,
+            ref=f"{record.image}:{tag}",
+            version=tag,
+        )
 
     def knob_spec(self) -> EngineKnobSpec:
         return EngineKnobSpec(
@@ -301,17 +348,35 @@ class RadianceEngine(EngineModule):
                     kind="mapping",
                     help="Radiance settings this plugin does not model, as YAML keys.",
                 ),
+                EngineKnob(
+                    name="container_port",
+                    label="Container port",
+                    kind="int",
+                    minimum=1,
+                    help="The port radiance listens on inside the container.",
+                ),
+                EngineKnob(
+                    name="gpu_index",
+                    label="GPU index",
+                    kind="int",
+                    minimum=0,
+                    help="Which GPU the container serves on (ROCR_VISIBLE_DEVICES).",
+                ),
+                EngineKnob(
+                    name="group_names",
+                    label="Render groups",
+                    kind="list",
+                    help="The host groups the container joins (render, video).",
+                ),
             )
         )
 
     def render(self, request: EngineRenderRequest) -> EngineCommand:
         """The radiance container command, plus the config file it mounts."""
-        settings = request.extra.get("settings")
-        if not isinstance(settings, RadianceSettings):
-            raise TypeError("the radiance engine needs the service-level settings")
         files = request.files
         if files is None or files.main is None:
             raise ValueError("the radiance engine needs the model's main file")
+        settings = self._settings(request)
         entry_id = str(request.extra.get("entry_id") or files.filename)
         model_path = container_model_path(files.filename)
         config_path = config_path_for(settings, entry_id)
@@ -338,6 +403,34 @@ class RadianceEngine(EngineModule):
         return AgentModelInfo(
             context_window=int(max_model_len) if isinstance(max_model_len, int) else None,
             has_vision=False,
+        )
+
+    def _settings(self, request: EngineRenderRequest) -> RadianceSettings:
+        """The deployment settings: the resolved knobs over the defaults."""
+        context = request.extra.get("deployment") or {}
+        image_ref = ""
+        if request.identity is not None:
+            image_ref = request.identity.ref
+        elif context.get("image_ref"):
+            image_ref = str(context["image_ref"])
+        if not image_ref:
+            raise ValueError(
+                "no radiance image for this model — enable the radiance installable "
+                "on the Binaries page"
+            )
+        overrides: dict[str, Any] = {}
+        for name in _SETTING_KNOBS:
+            value = request.knobs.get(name)
+            if value is None:
+                continue
+            overrides[name] = _coerce_setting(name, value)
+        group_names = tuple(overrides.pop("group_names", ("render", "video")))
+        return replace(
+            RadianceSettings(image_ref=image_ref),
+            group_names=group_names,
+            group_gids=resolve_group_gids(group_names),
+            config_dir=context.get("config_dir"),
+            **overrides,
         )
 
 

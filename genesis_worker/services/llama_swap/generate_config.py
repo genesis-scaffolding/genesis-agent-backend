@@ -3,12 +3,16 @@
 This module owns the whole pipeline:
 
   1. :func:`walk_models` — filter LLM candidates, walk catalog, yield :class:`ModelMatch`
-  2. :func:`evaluate_recipe` — resolve fields (override > recipe > default > computed),
-     apply size-based fallbacks, pick the engine option, delegate the rendering to it
+  2. :func:`evaluate_recipe` — resolve the knobs (override > recipe > default
+     recipe > service > computed), pick the engine option, delegate the
+     rendering to the engine that owns it
   3. :func:`build_entry` — assemble the llama-swap payload from the engine's command
 
 Both the YAML writer (:func:`build_config`) and the config editor UI
 (:func:`evaluate_all`) consume from this single pipeline.
+
+The core names no knob: it asks the engine's spec which knobs exist and
+what they accept, and it hands the resolved values to the engine.
 """
 
 from __future__ import annotations
@@ -26,35 +30,36 @@ from pydantic import ValidationError
 from ...contracts import Catalog, ComputeDevice, ModelEntry
 from .engines import engine_module, engine_module_for_kind
 from .engines.base import (
-    Deployment,
+    AgentModelInfo,
     DetectedFileSet,
     EngineCommand,
-    EngineIdentity,
     EngineModule,
     EngineOption,
     EngineRenderRequest,
     ModelKind,
     model_kind_for_file,
 )
-from .engines.knobs import FieldSource
-from .engines.llama_server import DEFAULT_HARDCODED_FLAGS
-from .engines.radiance import KvCacheDtype, RadianceSettings
+from .engines.knobs import (
+    EngineKnobSpec,
+    FieldSource,
+    KnobLayers,
+    KnobValidationError,
+    resolve_knobs,
+    resolve_paths,
+    select_knobs,
+    validate_knobs,
+)
+from .engines.llama_server import (
+    DEFAULT_HARDCODED_FLAGS,
+    DEFAULT_KV_QUANT_OVER,
+    DEFAULT_MMPROJ_OFFLOAD_OVER,
+)
 from .engines.selection import EngineSelection, EngineSelectionError, select_engine_option
 from .recipes import (
-    BUNDLED_RECIPES_PATH,
-    RadianceRecipe,
     Recipe,
     Recipes,
     recipe_engine_type,
 )
-
-# Resource policy thresholds (bytes). When a model's weight size exceeds
-# one of these, the corresponding VRAM-saver flag is added. These are
-# machine-dependent (would change if you swapped GPUs), not model-
-# dependent, so they live in code rather than in recipes.yaml.
-DEFAULT_KV_QUANT_OVER = 25_000_000_000  # add -ctk q8_0 -ctv q8_0 above this
-DEFAULT_MMPROJ_OFFLOAD_OVER = 25_000_000_000  # add --no-mmproj-offload above this
-DEFAULT_BINARY_REL = "vendor/llama.cpp/build/bin/llama-server"
 
 # The payload key the sidecar files travel under. They are stripped
 # before the payload is serialized: the files are written beside
@@ -63,6 +68,20 @@ SIDECAR_KEY = "_sidecars"
 
 # The per-model override key that names the engine option for a model.
 ENGINE_OVERRIDE_KEY = "engine"
+
+# The override keys the core owns: they are not engine knobs.
+CORE_OVERRIDE_KEYS = frozenset(
+    {
+        "device",
+        "gpu",  # the legacy alias of ``device``
+        "reasoning_effort",
+        ENGINE_OVERRIDE_KEY,
+        "radiance",  # the pre-registry nested block
+    }
+)
+
+# The legacy path: the operator runs their own llama-server build.
+DEFAULT_BINARY_REL = "vendor/llama.cpp/build/bin/llama-server"
 
 
 # ===========================================================================
@@ -92,6 +111,8 @@ class BuildOptions:
     ("for GGUF models I want the CUDA build").
 
     ``engine_knobs`` is the service-level knob slice, per engine type.
+    ``engine_extra`` is the per-engine-type context the service supplies
+    (the radiance deployment: the render groups, the config directory).
     """
 
     repo_root: Path
@@ -102,45 +123,36 @@ class BuildOptions:
     device: ComputeDevice | None = None
     service_engine_keys: Mapping[str, str] = field(default_factory=dict)
     engine_knobs: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    engine_extra: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     # Always-injected cmd flags. ``None`` → :data:`DEFAULT_HARDCODED_FLAGS`;
     # a non-empty tuple replaces the default set wholesale. Supplied from
     # the service's ``hardcoded_flags`` option (status-page editable).
     hardcoded_flags: tuple[str, ...] | None = None
-    radiance: RadianceSettings | None = None
     health_check_timeout_s: int = 60
 
 
 @dataclass(frozen=True)
 class EvaluatedConfig:
-    """Effective config for one model: every overridable field, with provenance."""
+    """Effective config for one model: every resolved knob, with provenance."""
 
     name: str
     entry_id: str
     matched_recipe: str | None
-    binary: str
     files: DetectedFileSet
-
-    kv_cache: str | None
-    mmproj_offload: bool | None
-    spec: dict[str, Any] | None
-    ctx_min: int | None
-    parallel: int | None
-    reasoning_budget: int | None
-    reasoning_budget_message: str | None
-    chat_template_file: str | None
-    sampling: dict[str, Any]
-    chat_template_kwargs: dict[str, Any]
-
-    provenance: dict[str, FieldSource]
+    # The resolved knob values, and where each of them came from.
+    knobs: Mapping[str, Any]
+    provenance: Mapping[str, FieldSource]
     cmd: str
-
-    extra_flags: tuple[str, ...] = ()
+    # What the pi exporter needs to know about the model, as the engine
+    # answers it.
+    agent: AgentModelInfo
+    # The engine type that rendered this model.
+    engine_type: str = ""
     # Accepted reasoning_effort values for this entry (recipe/override).
     # Engine-agnostic core metadata consumed by the pi export only;
     # ``None`` means no recorded vocabulary, the exporter applies its
     # default. Never serialised into llama-swap's config.yaml.
     reasoning_effort: list[str] | None = None
-    ctx_size: int | None = None
     device: ComputeDevice | None = None
     # Env-var entries to set on the child process. Rendered by the
     # engine (it owns the device env handling). Emitted to
@@ -149,12 +161,6 @@ class EvaluatedConfig:
     env: tuple[str, ...] = ()
     hardcoded_flags: tuple[str, ...] = DEFAULT_HARDCODED_FLAGS
     model_kind: ModelKind = ModelKind.GGUF
-    radiance: RadianceSettings | None = None
-    # The radiance file this entry's command mounts: its host path and its
-    # content. The file carries the tuning knobs, so it lives beside the
-    # config that names it.
-    radiance_config_path: Path | None = None
-    radiance_config: str | None = None
     # The engine option that serves this model and where the choice came
     # from. ``None`` when no engine option serves the model's kind (the
     # legacy binary path).
@@ -262,25 +268,6 @@ def detect_file_sets(entry: ModelEntry) -> list[DetectedFileSet]:
     ]
 
 
-def _resolve_binary(binary: str, repo_root: Path) -> str:
-    """Relative binaries resolve against the checkout root."""
-    p = Path(binary)
-    if not p.is_absolute():
-        p = repo_root / p
-    return str(p.resolve())
-
-
-def _resolve_chat_template_file(path: str) -> str:
-    """Relative chat_template_file paths resolve from the bundled recipes directory.
-
-    Absolute paths (user overrides) pass through unchanged.
-    """
-    p = Path(path)
-    if p.is_absolute():
-        return str(p)
-    return str((BUNDLED_RECIPES_PATH.parent / p).resolve())
-
-
 def make_entry_id(
     name: str,
     recipe: Recipe,
@@ -345,7 +332,6 @@ def walk_models(
     recipes: Recipes,
     *,
     overrides: dict[str, dict[str, Any]] | None = None,
-    binary_override: str | None = None,
     options: BuildOptions,
 ) -> Iterator[ModelMatch]:
     """Walk catalog with same filter as config.yaml. Yields per-model-match.
@@ -363,8 +349,6 @@ def walk_models(
                 continue
 
             for file_set in detect_file_sets(entry):
-                if file_set.model_kind == ModelKind.RAD and options.radiance is None:
-                    continue
                 resolved = recipes.resolve(entry.name, model_kind=file_set.model_kind)
                 if not resolved.matched:
                     continue
@@ -399,27 +383,130 @@ def walk_models(
 # ===========================================================================
 
 
-def _source_simple(
-    ovr: dict[str, Any], recipe: Recipe, default: Recipe | None, key: str
-) -> FieldSource:
-    """Source for a field that resolves via override > recipe > default."""
-    if key in ovr:
-        return FieldSource.OVERRIDE
-    val = getattr(recipe, key, None)
-    if val is not None and val != {} and val != []:
-        return FieldSource.RECIPE
-    if default is not None:
-        val = getattr(default, key, None)
-        if val is not None and val != {} and val != []:
-            return FieldSource.DEFAULT
-    return FieldSource.COMPUTED
+def _resolve_device(
+    ovr: dict[str, Any],
+    recipe: Recipe,
+    default_recipe: Recipe | None,
+    options: BuildOptions,
+) -> tuple[ComputeDevice | None, FieldSource]:
+    """The compute device for this model, and where it came from.
+
+    ``override > recipe > default recipe > service default``. Backward
+    compat: the legacy ``gpu`` key is an alias for ``device``, so
+    operators with pre-refactor overrides.yaml still see their pin
+    honoured. After the yaml roundtrip, ``device`` arrives as a plain
+    dict (``{"vendor": ...}`` for GpuDevice, ``{}`` for CpuDevice);
+    coerce it back to a ComputeDevice here.
+    """
+    raw_device = ovr.get("device")
+    if raw_device is None:
+        raw_device = ovr.get("gpu")
+    if isinstance(raw_device, dict):
+        from ...contracts.host import CpuDevice, GpuDevice
+
+        if "vendor" in raw_device:
+            raw_device = GpuDevice(**raw_device)
+        else:
+            raw_device = CpuDevice()
+    if raw_device is not None:
+        return raw_device, FieldSource.OVERRIDE
+    if recipe.device is not None:
+        return recipe.device, FieldSource.RECIPE
+    if default_recipe is not None and default_recipe.device is not None:
+        return default_recipe.device, FieldSource.DEFAULT
+    if options.device is not None:
+        # The service default is the framework's own pick (ADR-039), not
+        # a layer of the operator's.
+        return options.device, FieldSource.COMPUTED
+    return None, FieldSource.COMPUTED
 
 
-def _source_recipe_only(ovr: dict[str, Any], recipe: Recipe, key: str) -> FieldSource:
-    """Source for fields that never fall back from recipe to default."""
-    if key in ovr:
-        return FieldSource.OVERRIDE
-    return FieldSource.RECIPE
+def _resolve_reasoning_effort(
+    ovr: dict[str, Any],
+    recipe: Recipe,
+    default_recipe: Recipe | None,
+) -> tuple[list[str] | None, FieldSource]:
+    """The chat template's accepted reasoning vocabulary, and its source.
+
+    Engine-agnostic core metadata: the pi export consumes it, the
+    engine never sees it.
+    """
+    if "reasoning_effort" in ovr:
+        return ovr["reasoning_effort"], FieldSource.OVERRIDE
+    if recipe.reasoning_effort is not None:
+        return recipe.reasoning_effort, FieldSource.RECIPE
+    if default_recipe is not None and default_recipe.reasoning_effort is not None:
+        return default_recipe.reasoning_effort, FieldSource.DEFAULT
+    return None, FieldSource.COMPUTED
+
+
+# ===========================================================================
+# The knob layers
+# ===========================================================================
+
+
+def _override_knobs(
+    ovr: dict[str, Any],
+    spec: EngineKnobSpec,
+    module: EngineModule,
+) -> dict[str, Any]:
+    """The override's knob values.
+
+    An unknown key is an error: it names a knob the engine does not
+    have. The pre-registry nested ``radiance`` block is folded in for
+    the radiance engine and ignored for the others.
+    """
+    unknown = sorted(
+        name for name in ovr if name not in spec.names() and name not in CORE_OVERRIDE_KEYS
+    )
+    if unknown:
+        raise KnobValidationError(
+            f"the override names the unknown knob{'s' if len(unknown) > 1 else ''}: "
+            f"{', '.join(repr(name) for name in unknown)}"
+        )
+    values = {name: value for name, value in ovr.items() if name in spec.names()}
+    legacy = ovr.get("radiance")
+    if module.engine_type == "radiance" and isinstance(legacy, Mapping):
+        values.update({name: value for name, value in legacy.items() if name in spec.names()})
+    validate_knobs(spec, values, source="the override")
+    return values
+
+
+def _recipe_knobs(recipe: Recipe | None, spec: EngineKnobSpec) -> dict[str, Any]:
+    """The recipe's knob values, for the engine that serves the model.
+
+    A recipe tagged with an engine type is validated against that
+    engine's spec: a knob it does not declare is an error. An untagged
+    recipe's knobs reach only the engines that declare them.
+    """
+    if recipe is None:
+        return {}
+    if recipe.engine is not None:
+        validate_knobs(spec, recipe.knobs, source=f"recipe {recipe.name!r}")
+        return dict(recipe.knobs)
+    values = select_knobs(spec, recipe.knobs)
+    validate_knobs(spec, values, source=f"recipe {recipe.name!r}")
+    return values
+
+
+def _knob_layers(
+    recipe: Recipe,
+    default_recipe: Recipe | None,
+    ovr: dict[str, Any],
+    module: EngineModule,
+    spec: EngineKnobSpec,
+    options: BuildOptions,
+) -> KnobLayers:
+    """The layers the knobs resolve through."""
+    service = dict(options.engine_knobs.get(module.engine_type, {}))
+    validate_knobs(spec, service, source=f"the {module.engine_type} service option slice")
+    return KnobLayers(
+        override=_override_knobs(ovr, spec, module),
+        recipe=_recipe_knobs(recipe, spec),
+        default_recipe=_recipe_knobs(default_recipe, spec),
+        service=service,
+        computed={},
+    )
 
 
 # ===========================================================================
@@ -434,57 +521,26 @@ def evaluate_recipe(
     entry_id: str,
     name: str,
     default_recipe: Recipe | None = None,
-    binary_override: str | None = None,
     options: BuildOptions,
     overrides: dict[str, Any] | None = None,
 ) -> EvaluatedConfig:
-    """Resolve every overridable field, apply fallbacks, render cmd.
+    """Resolve every knob, pick the engine, render the command.
 
-    Llama-server precedence is ``override > recipe > default_recipe >
-    computed``. Radiance precedence is ``override > recipe > service
-    option``; it has no default-recipe layer. Size-based fallbacks for
-    ``kv_cache`` and ``mmproj_offload`` fire here so the rendered cmd and
-    the structured view never disagree.
+    The knob cascade is ``override > recipe > default recipe > service >
+    computed``; the computed layer is the engine's own. The engine
+    renders the command and answers what the pi exporter needs.
     """
-    ovr = overrides or {}
+    ovr = dict(overrides or {})
 
-    if files.model_kind == ModelKind.RAD:
-        return _evaluate_radiance_recipe(
-            recipe,
-            files,
-            entry_id=entry_id,
-            name=name,
-            options=options,
-            overrides=ovr,
-        )
+    # --- the module that renders this model ---
+    module = _engine_module_for(recipe, files.model_kind)
 
-    # --- device with full cascade (override > recipe > default_recipe >
-    # service default > None). The service-level default sits between
-    # the recipe-default and "no pin" so it acts as the head honcho for
-    # models without explicit device values. Backward-compat: read the
-    # legacy ``gpu`` key as an alias for ``device`` so operators with
-    # pre-refactor overrides.yaml still see their pin honoured. After
-    # the yaml roundtrip, ``device`` arrives as a plain dict
-    # (``{"vendor": ...}`` for GpuDevice, ``{}`` for CpuDevice); coerce
-    # back to a ComputeDevice here so the engine and
-    # ``EvaluatedConfig`` see a polymorphic value, not a dict.
-    raw_device = ovr.get("device")
-    if raw_device is None:
-        raw_device = ovr.get("gpu")  # legacy alias
-    if isinstance(raw_device, dict):
-        from ...contracts.host import CpuDevice, GpuDevice
-
-        if "vendor" in raw_device:
-            raw_device = GpuDevice(**raw_device)
-        else:
-            raw_device = CpuDevice()
-    device = raw_device
-    if device is None:
-        device = recipe.device
-    if device is None and default_recipe:
-        device = default_recipe.device
-    if device is None:
-        device = options.device
+    # --- the device: the hardware cascade (core-level, ADR-039) ---
+    if module.accepts_device_pin:
+        device, device_source = _resolve_device(ovr, recipe, default_recipe, options)
+    else:
+        device, device_source = None, FieldSource.COMPUTED
+    reasoning_effort, effort_source = _resolve_reasoning_effort(ovr, recipe, default_recipe)
 
     # --- the engine option that serves this model ---
     selection = _select_engine(files.model_kind, recipe, ovr, options, device)
@@ -493,172 +549,65 @@ def evaluate_recipe(
     option = selection.option
     identity = option.identity if option is not None else None
 
-    # --- binary (5-level) ---
-    binary_str = (
-        ovr.get("binary")
-        or recipe.binary
-        or (identity.ref if identity is not None else None)
-        or binary_override
-        or (default_recipe.binary if default_recipe else None)
-        or options.default_binary_rel
-    )
-    resolved_binary = _resolve_binary(binary_str, options.repo_root)
-    if "binary" in ovr:
-        binary_source = FieldSource.OVERRIDE
-    elif recipe.binary:
-        binary_source = FieldSource.RECIPE
-    elif identity is not None or binary_override:
-        binary_source = FieldSource.COMPUTED
-    elif default_recipe and default_recipe.binary:
-        binary_source = FieldSource.DEFAULT
-    else:
-        binary_source = FieldSource.COMPUTED
+    # --- the knobs ---
+    spec = module.knob_spec()
 
-    # --- simple fields (parallel, ctx_min, etc.) ---
-    parallel = ovr.get("parallel", recipe.parallel)
-    if parallel is None and default_recipe:
-        parallel = default_recipe.parallel
-
-    ctx_min = ovr.get("ctx_min", recipe.ctx_min)
-    if ctx_min is None and default_recipe:
-        ctx_min = default_recipe.ctx_min
-
-    ctx_size = ovr.get("ctx_size", recipe.ctx_size)
-    if ctx_size is None and default_recipe:
-        ctx_size = default_recipe.ctx_size
-
-    reasoning_budget = ovr.get("reasoning_budget", recipe.reasoning_budget)
-    if reasoning_budget is None and default_recipe:
-        reasoning_budget = default_recipe.reasoning_budget
-
-    reasoning_effort = ovr.get("reasoning_effort", recipe.reasoning_effort)
-    if reasoning_effort is None and default_recipe:
-        reasoning_effort = default_recipe.reasoning_effort
-
-    reasoning_budget_message = ovr.get("reasoning_budget_message", recipe.reasoning_budget_message)
-    if reasoning_budget_message is None and default_recipe:
-        reasoning_budget_message = default_recipe.reasoning_budget_message
-
-    chat_template_file = ovr.get("chat_template_file", recipe.chat_template_file)
-    if chat_template_file is None and default_recipe:
-        chat_template_file = default_recipe.chat_template_file
-
-    spec = ovr.get("spec", recipe.spec)
-
-    # --- kv_cache with size-based fallback ---
-    kv_cache = ovr.get("kv_cache", recipe.kv_cache)
-    if kv_cache is None and default_recipe:
-        kv_cache = default_recipe.kv_cache
-    if kv_cache is None and files.weight_bytes > options.kv_quant_over:
-        kv_cache = "q8_0"
-
-    # --- mmproj_offload with size-based fallback ---
-    mmproj_offload = ovr.get("mmproj_offload", recipe.mmproj_offload)
-    if mmproj_offload is None and default_recipe:
-        mmproj_offload = default_recipe.mmproj_offload
-    if mmproj_offload is None and files.weight_bytes > options.mmproj_offload_over:
-        mmproj_offload = True
-
-    # --- sampling / chat_template_kwargs (no default fallback) ---
-    sampling = ovr.get("sampling", recipe.sampling) or {}
-    chat_template_kwargs = ovr.get("chat_template_kwargs", recipe.chat_template_kwargs)
-
-    extra_flags: list[str] = ovr.get("extra_flags", list(recipe.extra_flags))
-    if not extra_flags and default_recipe:
-        extra_flags = list(default_recipe.extra_flags)
-
-    provenance: dict[str, FieldSource] = {
-        "binary": binary_source,
-        "kv_cache": _source_simple(ovr, recipe, default_recipe, "kv_cache"),
-        "mmproj_offload": _source_simple(ovr, recipe, default_recipe, "mmproj_offload"),
-        "spec": _source_simple(ovr, recipe, default_recipe, "spec"),
-        "ctx_min": _source_simple(ovr, recipe, default_recipe, "ctx_min"),
-        "ctx_size": _source_simple(ovr, recipe, default_recipe, "ctx_size"),
-        "parallel": _source_simple(ovr, recipe, default_recipe, "parallel"),
-        "reasoning_budget": _source_simple(ovr, recipe, default_recipe, "reasoning_budget"),
-        "reasoning_budget_message": _source_simple(
-            ovr, recipe, default_recipe, "reasoning_budget_message"
-        ),
-        "reasoning_effort": _source_simple(ovr, recipe, default_recipe, "reasoning_effort"),
-        "chat_template_file": _source_simple(ovr, recipe, default_recipe, "chat_template_file"),
-        "sampling": _source_recipe_only(ovr, recipe, "sampling"),
-        "chat_template_kwargs": _source_recipe_only(ovr, recipe, "chat_template_kwargs"),
-        "extra_flags": _source_recipe_only(ovr, recipe, "extra_flags"),
-        # ``device`` reads from the ``device`` key (canonical) or the
-        # legacy ``gpu`` key (alias) — both count as OVERRIDE for
-        # provenance.
-        "device": (
-            FieldSource.OVERRIDE
-            if "device" in ovr or "gpu" in ovr
-            else _source_simple(ovr, recipe, default_recipe, "device")
-        ),
-    }
-
-    # --- the engine renders the command ---
+    # --- the knobs ---
+    layers = _knob_layers(recipe, default_recipe, ovr, module, spec, options)
     hardcoded_flags = (
         tuple(options.hardcoded_flags)
         if options.hardcoded_flags is not None
         else DEFAULT_HARDCODED_FLAGS
     )
-    knobs: dict[str, Any] = {
-        "binary": resolved_binary,
-        "kv_cache": kv_cache,
-        "mmproj_offload": mmproj_offload,
-        "spec": spec,
-        "ctx_min": ctx_min,
-        "ctx_size": ctx_size,
-        "parallel": parallel,
-        "reasoning_budget": reasoning_budget,
-        "reasoning_budget_message": reasoning_budget_message,
-        "chat_template_file": (
-            _resolve_chat_template_file(chat_template_file) if chat_template_file else None
-        ),
-        "sampling": sampling,
-        "chat_template_kwargs": chat_template_kwargs,
-        "extra_flags": tuple(extra_flags),
+    extra: dict[str, Any] = {
+        "entry_id": entry_id,
+        "legacy_binary_rel": options.default_binary_rel,
+        "provenance": {},
+        "hardcoded_flags": hardcoded_flags,
+        "kv_quant_over": options.kv_quant_over,
+        "mmproj_offload_over": options.mmproj_offload_over,
+        "reasoning_effort": reasoning_effort,
+        "deployment": dict(options.engine_extra.get(module.engine_type, {})),
     }
-    # The service-level knob slice fills the gaps the override and the
-    # recipe left.
-    for knob_name, knob_value in options.engine_knobs.get("llama-server", {}).items():
-        if knobs.get(knob_name) is None:
-            knobs[knob_name] = knob_value
-
-    module = _engine_module_for(recipe, files.model_kind)
-    command = module.render(
-        EngineRenderRequest(
-            option=option or _legacy_option(module.engine_type, files.model_kind, resolved_binary),
-            identity=identity or EngineIdentity(deployment=Deployment.BINARY, ref=resolved_binary),
-            knobs=knobs,
-            files=files,
-            device=device,
-            model_kind=files.model_kind,
-            extra={"provenance": provenance, "hardcoded_flags": hardcoded_flags},
-        )
+    request = EngineRenderRequest(
+        option=option or _legacy_option(module.engine_type, files.model_kind),
+        identity=identity,
+        knobs={},
+        files=files,
+        device=device,
+        model_kind=files.model_kind,
+        extra=extra,
     )
+    resolved = resolve_knobs(spec, replace(layers, computed=module.computed_knobs(request)))
+    values = resolve_paths(resolved.values, spec, options.repo_root)
+
+    render_request = replace(
+        request,
+        knobs=values,
+        extra={**extra, "provenance": dict(resolved.provenance)},
+    )
+    command = module.render(render_request)
+    agent = module.agent_export(render_request)
 
     return EvaluatedConfig(
         name=name,
         entry_id=entry_id,
         matched_recipe=recipe.name,
-        binary=resolved_binary,
         files=files,
-        kv_cache=kv_cache,
-        mmproj_offload=mmproj_offload,
-        spec=spec,
-        ctx_min=ctx_min,
-        ctx_size=ctx_size,
-        parallel=parallel,
-        reasoning_budget=reasoning_budget,
-        reasoning_budget_message=reasoning_budget_message,
-        reasoning_effort=reasoning_effort,
-        chat_template_file=chat_template_file,
-        sampling=sampling,
-        chat_template_kwargs=chat_template_kwargs,
-        provenance=provenance,
+        knobs=values,
+        provenance={
+            **resolved.provenance,
+            "device": device_source,
+            "reasoning_effort": effort_source,
+        },
         cmd=command.cmd,
+        agent=agent,
+        engine_type=module.engine_type,
+        reasoning_effort=reasoning_effort,
         device=device,
         env=command.env,
         hardcoded_flags=hardcoded_flags,
+        model_kind=files.model_kind,
         engine_selection=selection,
         command=command,
     )
@@ -706,7 +655,6 @@ def _engine_module_for(recipe: Recipe, model_kind: ModelKind) -> EngineModule:
 def _legacy_option(
     engine_type: str,
     model_kind: ModelKind,
-    binary: str,
 ) -> EngineOption:
     """The engine option for the legacy path: the operator's own binary."""
     return EngineOption(
@@ -715,172 +663,7 @@ def _legacy_option(
         key=None,
         backend=None,
         model_kinds=(model_kind.value,),
-        identity=EngineIdentity(deployment=Deployment.BINARY, ref=binary),
         order=-1,
-    )
-
-
-def _container_option(
-    engine_type: str,
-    model_kind: ModelKind,
-    image_ref: str,
-) -> EngineOption:
-    """The engine option for a container that pulls its image on first start."""
-    return EngineOption(
-        name=engine_type,
-        engine_type=engine_type,
-        key=None,
-        backend=None,
-        model_kinds=(model_kind.value,),
-        identity=EngineIdentity(deployment=Deployment.CONTAINER, ref=image_ref),
-        order=-1,
-    )
-
-
-def _radiance_cascade_value(
-    overrides: RadianceRecipe,
-    recipe: Recipe,
-    key: str,
-    fallback: Any,
-) -> tuple[Any, FieldSource]:
-    if key in overrides.model_fields_set:
-        value = getattr(overrides, key)
-        if value is not None:
-            return value, FieldSource.OVERRIDE
-    radiance_recipe = recipe.radiance
-    if radiance_recipe is not None and key in radiance_recipe.model_fields_set:
-        value = getattr(radiance_recipe, key)
-        if value is not None:
-            return value, FieldSource.RECIPE
-    return fallback, FieldSource.COMPUTED
-
-
-def _evaluate_radiance_recipe(
-    recipe: Recipe,
-    files: DetectedFileSet,
-    *,
-    entry_id: str,
-    name: str,
-    options: BuildOptions,
-    overrides: dict[str, Any],
-) -> EvaluatedConfig:
-    base_settings = options.radiance
-    if base_settings is None:
-        raise RuntimeError("radiance engine is not available")
-    if files.main is None:
-        raise ValueError(f"radiance model {entry_id!r} has no main file")
-
-    raw_override = overrides.get("radiance")
-    radiance_overrides = RadianceRecipe.model_validate(raw_override or {})
-    tp, tp_source = _radiance_cascade_value(radiance_overrides, recipe, "tp", base_settings.tp)
-    max_model_len, max_model_len_source = _radiance_cascade_value(
-        radiance_overrides, recipe, "max_model_len", base_settings.max_model_len
-    )
-    max_num_seqs, max_num_seqs_source = _radiance_cascade_value(
-        radiance_overrides, recipe, "max_num_seqs", base_settings.max_num_seqs
-    )
-    kv_cache_dtype, kv_cache_dtype_source = _radiance_cascade_value(
-        radiance_overrides, recipe, "kv_cache_dtype", base_settings.kv_cache_dtype
-    )
-    gpu_headroom_mib, gpu_headroom_mib_source = _radiance_cascade_value(
-        radiance_overrides, recipe, "gpu_headroom_mib", base_settings.gpu_headroom_mib
-    )
-    extra_config, extra_config_source = _radiance_cascade_value(
-        radiance_overrides, recipe, "extra_config", base_settings.extra_config
-    )
-    settings = replace(
-        base_settings,
-        tp=int(tp),
-        max_model_len=int(max_model_len),
-        max_num_seqs=int(max_num_seqs),
-        kv_cache_dtype=KvCacheDtype(kv_cache_dtype),
-        gpu_headroom_mib=int(gpu_headroom_mib),
-        extra_config=dict(extra_config),
-    )
-
-    # --- the engine option that serves this model ---
-    # Radiance models carry no device pin: the container selects its own
-    # GPU (ROCR_VISIBLE_DEVICES). The cascade therefore gets no device
-    # for them, and the host's accelerator does not gate the choice.
-    selection = _select_engine(files.model_kind, recipe, overrides, options, None)
-    option = selection.option
-    if selection.error and option is None:
-        raise EngineSelectionError(selection.error)
-
-    # The core ``reasoning_effort`` field (a Recipe field, not a radiance
-    # one): top-level override key first, then the recipe. Radiance has no
-    # default-recipe layer, so unset stays None: the exporter default.
-    reasoning_effort = overrides.get("reasoning_effort", recipe.reasoning_effort)
-    provenance = {
-        "tp": tp_source,
-        "max_model_len": max_model_len_source,
-        "max_num_seqs": max_num_seqs_source,
-        "kv_cache_dtype": kv_cache_dtype_source,
-        "gpu_headroom_mib": gpu_headroom_mib_source,
-        "extra_config": extra_config_source,
-        "ctx_size": max_model_len_source,
-        "reasoning_effort": (
-            FieldSource.OVERRIDE
-            if "reasoning_effort" in overrides
-            else _source_simple(overrides, recipe, None, "reasoning_effort")
-        ),
-    }
-    module = _engine_module_for(recipe, files.model_kind)
-    command = module.render(
-        EngineRenderRequest(
-            option=option
-            or _container_option(module.engine_type, files.model_kind, settings.image_ref),
-            identity=(
-                option.identity
-                if option is not None and option.identity is not None
-                else EngineIdentity(deployment=Deployment.CONTAINER, ref=settings.image_ref)
-            ),
-            knobs={
-                "tp": settings.tp,
-                "max_model_len": settings.max_model_len,
-                "max_num_seqs": settings.max_num_seqs,
-                "kv_cache_dtype": settings.kv_cache_dtype,
-                "gpu_headroom_mib": settings.gpu_headroom_mib,
-                "extra_config": dict(settings.extra_config),
-            },
-            files=files,
-            device=None,
-            model_kind=files.model_kind,
-            extra={"settings": settings, "entry_id": entry_id},
-        )
-    )
-    config_path = command.sidecars[0].path if command.sidecars else None
-    config_text = command.sidecars[0].content if command.sidecars else None
-    return EvaluatedConfig(
-        name=name,
-        entry_id=entry_id,
-        matched_recipe=recipe.name,
-        binary="",
-        files=files,
-        kv_cache=None,
-        mmproj_offload=None,
-        spec=None,
-        ctx_min=None,
-        ctx_size=settings.max_model_len,
-        parallel=None,
-        reasoning_budget=None,
-        reasoning_budget_message=None,
-        reasoning_effort=reasoning_effort,
-        chat_template_file=None,
-        sampling={},
-        chat_template_kwargs={},
-        provenance=provenance,
-        cmd=command.cmd,
-        extra_flags=(),
-        device=None,
-        env=command.env,
-        hardcoded_flags=(),
-        model_kind=ModelKind.RAD,
-        radiance=settings,
-        radiance_config_path=config_path,
-        radiance_config=config_text,
-        engine_selection=selection,
-        command=command,
     )
 
 
@@ -906,7 +689,6 @@ def evaluate_all_report(
     recipes: Recipes,
     overrides: dict[str, dict[str, Any]] | None = None,
     *,
-    binary_override: str | None = None,
     options: BuildOptions,
 ) -> EvaluationReport:
     """Evaluate every catalog entry, isolating invalid per-model overrides."""
@@ -916,7 +698,6 @@ def evaluate_all_report(
         catalog,
         recipes,
         overrides=overrides,
-        binary_override=binary_override,
         options=options,
     ):
         display = make_display_name(match.files.filename, match.recipe, match.multi_match)
@@ -927,14 +708,13 @@ def evaluate_all_report(
                 entry_id=match.entry_id,
                 name=display,
                 default_recipe=recipes.default,
-                binary_override=binary_override,
                 options=options,
                 overrides=match.entry_overrides,
             )
         except ValidationError as exc:
             errors.append(_model_validation_error(exc, entry_id=match.entry_id, name=display))
             continue
-        except EngineSelectionError as exc:
+        except (EngineSelectionError, KnobValidationError, ValueError) as exc:
             errors.append(
                 ModelEvaluationError(entry_id=match.entry_id, name=display, message=str(exc))
             )
@@ -948,7 +728,6 @@ def evaluate_all(
     recipes: Recipes,
     overrides: dict[str, dict[str, Any]] | None = None,
     *,
-    binary_override: str | None = None,
     options: BuildOptions,
 ) -> dict[str, EvaluatedConfig]:
     """Evaluate every LLM catalog entry. Returns ``{entry_id: EvaluatedConfig}``.
@@ -960,7 +739,6 @@ def evaluate_all(
         catalog,
         recipes,
         overrides=overrides,
-        binary_override=binary_override,
         options=options,
     ).configs
 
@@ -978,7 +756,6 @@ def build_entry(
     entry_id: str,
     multi_match: bool,
     default_recipe: Recipe | None = None,
-    binary_override: str | None = None,
     options: BuildOptions,
     overrides: dict[str, Any] | None = None,
 ) -> tuple[str, dict]:
@@ -995,7 +772,6 @@ def build_entry(
         entry_id=entry_id,
         name=display,
         default_recipe=default_recipe,
-        binary_override=binary_override,
         options=options,
         overrides=overrides,
     )
@@ -1046,7 +822,6 @@ def build_config(
     recipes: Recipes,
     overrides: dict[str, dict[str, Any]] | None = None,
     *,
-    binary_override: str | None = None,
     options: BuildOptions,
 ) -> list[tuple[str, dict]]:
     """Walk the catalog, match recipes, apply overrides, emit entries.
@@ -1059,7 +834,6 @@ def build_config(
         catalog,
         recipes,
         overrides=overrides,
-        binary_override=binary_override,
         options=options,
     ):
         try:
@@ -1070,11 +844,10 @@ def build_config(
                 entry_id=match.entry_id,
                 multi_match=match.multi_match,
                 default_recipe=recipes.default,
-                binary_override=binary_override,
                 options=options,
                 overrides=match.entry_overrides,
             )
-        except (ValidationError, EngineSelectionError):
+        except (ValidationError, EngineSelectionError, KnobValidationError, ValueError):
             continue
         entries.append((match.entry_id, data))
     return entries

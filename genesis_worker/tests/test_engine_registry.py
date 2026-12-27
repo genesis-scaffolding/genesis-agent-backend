@@ -257,7 +257,7 @@ def test_the_agent_export_answers_the_exporter_questions() -> None:
     request = engine_base.EngineRenderRequest(
         option=EngineOption(name="llama-server-cuda", engine_type="llama-server"),
         identity=EngineIdentity(deployment=Deployment.BINARY, ref="/opt/llama-server"),
-        knobs={"ctx_size": 4096, "reasoning_effort": ["low", "high"]},
+        knobs={"ctx_size": 4096},
         files=engine_base.DetectedFileSet(
             main=Path("/tmp/model.gguf"),
             filename="model.gguf",
@@ -267,6 +267,7 @@ def test_the_agent_export_answers_the_exporter_questions() -> None:
             weight_bytes=1,
             model_kind=ModelKind.GGUF,
         ),
+        extra={"reasoning_effort": ["low", "high"]},
     )
     info = module.agent_export(request)
     assert info.context_window == 4096

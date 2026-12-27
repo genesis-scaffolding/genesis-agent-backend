@@ -38,14 +38,13 @@ _FIXED_HOST = HostInfo(
 
 
 def _cfg(entry_id: str = "qwen-27B", *, ctx_size: int = 40960) -> EvaluatedConfig:
+    from genesis_worker.services.llama_swap.engines.base import AgentModelInfo
     from genesis_worker.services.llama_swap.generate_config import DetectedFileSet
 
     return EvaluatedConfig(
-        chat_template_kwargs={},  # type: ignore[arg-type]
         name=entry_id,
         entry_id=entry_id,
         matched_recipe=None,
-        binary="ignored",
         files=DetectedFileSet(
             main=Path("/tmp/m.gguf"),
             filename=f"{entry_id}.gguf",
@@ -54,18 +53,10 @@ def _cfg(entry_id: str = "qwen-27B", *, ctx_size: int = 40960) -> EvaluatedConfi
             is_mtp=False,
             weight_bytes=0,
         ),
-        kv_cache=None,
-        mmproj_offload=None,
-        spec=None,
-        ctx_min=None,
-        parallel=None,
-        reasoning_budget=None,
-        reasoning_budget_message=None,
-        chat_template_file=None,
-        sampling={},
+        knobs={},
         provenance={},
         cmd="",
-        ctx_size=ctx_size,
+        agent=AgentModelInfo(context_window=ctx_size),
     )
 
 

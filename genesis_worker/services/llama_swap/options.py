@@ -2,35 +2,14 @@
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from ...contracts.host import ComputeDevice
 from ...utils.installables import InstallableRecord
-from .engines.radiance import KvCacheDtype
-
-
-class RadianceOptions(BaseModel):
-    """Deployment and tuning defaults for the radiance engine."""
-
-    container_port: int = Field(default=8000, gt=0)
-    gpu_index: int = Field(default=0, ge=0)
-    group_names: list[str] = Field(default_factory=lambda: ["render", "video"])
-    tp: int = Field(default=1, ge=1)
-    max_model_len: int = Field(default=32768, ge=0)
-    max_num_seqs: int = Field(default=8, ge=1)
-    kv_cache_dtype: KvCacheDtype = KvCacheDtype.I8
-    gpu_headroom_mib: int = Field(default=96, ge=0)
-    ttl_s: int = Field(default=0, ge=0)
-    unload_timeout_s: int = Field(default=90, ge=0)
-    stop_grace_s: int = Field(default=60, ge=0)
-    check_endpoint: str = "/v1/models"
-    extra_docker_args: list[str] = Field(default_factory=list)
-    # Radiance settings this plugin does not model, as the YAML keys of the
-    # model's entry (e.g. {"prefix-cache-mib": 1024}).
-    extra_config: dict[str, Any] = Field(default_factory=dict)
 
 
 class LlamaSwapOptions(BaseModel):
@@ -69,15 +48,21 @@ class LlamaSwapOptions(BaseModel):
     # → ``{vendor, index, label}``, CpuDevice → ``{}``). Override via
     # ``GENESIS_SERVICES__LLAMA_SWAP__DEFAULT_DEVICE``.
     default_device: ComputeDevice | None = None
-    # Always-injected llama-server cmd flags (see generate_config's
+    # Always-injected llama-server cmd flags (see the llama-server module's
     # DEFAULT_HARDCODED_FLAGS). ``None`` = use the framework defaults;
     # a non-empty list replaces them wholesale. Persisted through the
     # per-service JSON sidecar (list-typed, like comfyui's extra_args);
     # edited on the status page's "Server flags" section.
     hardcoded_flags: list[str] | None = None
-    # Radiance engine defaults. The image itself comes from its docker_image
-    # installable record rather than this option slice.
-    radiance: RadianceOptions = Field(default_factory=RadianceOptions)
+    # The service-level knob slices, per engine type: the knobs the
+    # operator sets for every model that engine serves. The engine's own
+    # spec validates them, so a value the engine would reject is refused
+    # rather than silently ignored.
+    engines: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    # The service-level engine choice, per model kind: the selection key
+    # the operator wants for that kind ("for GGUF models I want the CUDA
+    # build"). A kind that is absent leaves the choice to the cascade.
+    service_engine_keys: dict[str, str] = Field(default_factory=dict)
     # Global llama-swap health-check budget in seconds. Radiance loads large
     # models before opening its HTTP server, so this covers a multi-minute load.
     health_check_timeout_s: int = Field(default=600, ge=0)
@@ -89,5 +74,33 @@ class LlamaSwapOptions(BaseModel):
     recipes_path: Path | None = None
     log_file: Path | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _fold_legacy_options(cls, data: Any) -> Any:
+        """The pre-registry option slices are read once and folded in.
 
-__all__ = ["LlamaSwapOptions", "RadianceOptions"]
+        The ``radiance`` slice becomes ``engines.radiance``; the explicit
+        slice wins on a key collision.
+        """
+        if not isinstance(data, dict):
+            return data
+        legacy = data.get("radiance")
+        if legacy is None:
+            return data
+        folded = dict(data)
+        engines = dict(folded.get("engines") or {})
+        radiance = dict(engines.get("radiance") or {})
+        for key, value in dict(legacy).items():
+            radiance.setdefault(key, value)
+        engines["radiance"] = radiance
+        folded["engines"] = engines
+        folded.pop("radiance", None)
+        warnings.warn(
+            "the llama_swap 'radiance' option slice is deprecated; use 'engines.radiance' instead",
+            FutureWarning,
+            stacklevel=2,
+        )
+        return folded
+
+
+__all__ = ["LlamaSwapOptions"]

@@ -14,7 +14,6 @@ import yaml
 from genesis_worker import GenesisWorker
 from genesis_worker.contracts.host import Hardware, HostInfo
 from genesis_worker.services.llama_swap import LlamaSwapService
-from genesis_worker.services.llama_swap.engines.radiance import KvCacheDtype
 from genesis_worker.services.llama_swap.generate_config import (
     is_config_stale,
     read_generated_at,
@@ -27,7 +26,7 @@ from genesis_worker.tests._factories import service_ctx
 @pytest.fixture(autouse=True)
 def _stub_radiance_group_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        "genesis_worker.services.llama_swap.service.resolve_group_gids",
+        "genesis_worker.services.llama_swap.engines.radiance.resolve_group_gids",
         lambda names: (),
     )
 
@@ -82,20 +81,22 @@ def test_override_recipes_merge_over_bundled(tmp_path: Path) -> None:
         "recipes:\n"
         "  new-llm:\n"
         "    match: newllm\n"
-        "    ctx_min: 4096\n"
+        "    knobs:\n"
+        "      ctx_min: 4096\n"
         "  default:\n"
-        "    ctx_min: 1024\n"
+        "    knobs:\n"
+        "      ctx_min: 1024\n"
     )
     svc = LlamaSwapService(service_ctx(tmp_path))
     recipes = svc.list_recipes()
     by_name = {r.name: r for r in recipes.matchable}
     assert "new-llm" in by_name
     assert by_name["new-llm"].source == "override"
-    assert by_name["new-llm"].ctx_min == 4096
+    assert by_name["new-llm"].knobs["ctx_min"] == 4096
     assert recipes.default is not None
     assert recipes.default.name == "default"
     assert recipes.default.source == "override"
-    assert recipes.default.ctx_min == 1024
+    assert recipes.default.knobs["ctx_min"] == 1024
 
 
 def test_missing_override_file_is_skipped(tmp_path: Path) -> None:
@@ -874,7 +875,7 @@ def test_evaluate_model_config_uses_framework_binary_for_qwen_recipe(
     # Entry ID from piece filename: "qwen3-6-gguf.gguf" → "qwen3-6-gguf"
     # qwen3.6 has multiple recipes (thinking + instruct), so the entry ID gets a suffix.
     assert "qwen3-6-gguf-thinking" in configs
-    assert configs["qwen3-6-gguf-thinking"].binary == str(binary)
+    assert configs["qwen3-6-gguf-thinking"].knobs["binary"] == str(binary)
 
 
 def test_evaluate_model_config_falls_back_to_legacy_when_no_variant(
@@ -920,7 +921,7 @@ def test_evaluate_model_config_falls_back_to_legacy_when_no_variant(
     configs = svc.evaluate_model_config(catalog)
     # Entry ID from piece filename; fallback to legacy binary
     assert "qwen3-6-gguf-thinking" in configs
-    assert configs["qwen3-6-gguf-thinking"].binary == str(legacy)
+    assert configs["qwen3-6-gguf-thinking"].knobs["binary"] == str(legacy)
 
 
 def test_installs_returns_five_entries_duplicate(tmp_path: Path) -> None:
@@ -1110,14 +1111,9 @@ def test_radiance_image_ref_is_none_when_the_record_is_disabled(tmp_path: Path) 
     assert svc.radiance_image_ref() is None
 
 
-def test_build_options_carries_the_radiance_settings(
+def test_build_options_carries_the_radiance_deployment(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        "genesis_worker.services.llama_swap.service.resolve_group_gids",
-        lambda names: (("render", "992"), ("video", "44")),
-    )
     svc = LlamaSwapService(
         service_ctx(
             tmp_path,
@@ -1129,13 +1125,12 @@ def test_build_options_carries_the_radiance_settings(
         )
     )
     options = svc._build_options()  # noqa: SLF001
-    assert options.radiance is not None
-    assert options.radiance.image_ref == "stilldeadcode/radiance:latest"
-    assert options.radiance.gpu_index == 1
-    assert options.radiance.tp == 2
-    assert options.radiance.group_gids == (("render", "992"), ("video", "44"))
-    assert options.radiance.kv_cache_dtype == KvCacheDtype.I8
-    assert options.radiance.config_dir == svc.config_path.parent / "radiance"
+    deployment = options.engine_extra["radiance"]
+    assert deployment["image_ref"] == "stilldeadcode/radiance:latest"
+    assert deployment["config_dir"] == svc.config_path.parent / "radiance"
+    # The legacy slice is folded into the engine's knob slice.
+    assert options.engine_knobs["radiance"]["gpu_index"] == 1
+    assert options.engine_knobs["radiance"]["tp"] == 2
 
 
 def test_build_options_carries_the_radiance_extra_config(tmp_path: Path) -> None:
@@ -1150,17 +1145,16 @@ def test_build_options_carries_the_radiance_extra_config(tmp_path: Path) -> None
         )
     )
     options = svc._build_options()  # noqa: SLF001
-    assert options.radiance is not None
-    assert dict(options.radiance.extra_config) == {"prefix-cache-mib": 1024}
+    assert dict(options.engine_knobs["radiance"]["extra_config"]) == {"prefix-cache-mib": 1024}
 
 
-def test_build_options_has_no_radiance_settings_without_the_record(
+def test_build_options_has_no_radiance_deployment_without_the_record(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     svc = LlamaSwapService(service_ctx(tmp_path, options={"llama_server_variant": None}))
     monkeypatch.setattr(svc, "installable_records", list)
-    assert svc._build_options().radiance is None  # noqa: SLF001
+    assert "radiance" not in svc._build_options().engine_extra  # noqa: SLF001
 
 
 def test_bundled_radiance_recipe_matches_the_qwen38_mxfp4_model(tmp_path: Path) -> None:
@@ -1194,9 +1188,63 @@ def test_bundled_radiance_recipe_matches_the_qwen38_mxfp4_model(tmp_path: Path) 
     assert set(configs) == {"qwen3-8-27b-mxfp4"}
     config = configs["qwen3-8-27b-mxfp4"]
     assert config.matched_recipe == "radiance-qwen3-8-27b-mxfp4"
-    assert config.radiance is not None
-    assert config.radiance.tp == 1
-    assert config.radiance.max_model_len == 32768
-    assert config.radiance.max_num_seqs == 8
-    assert config.radiance.kv_cache_dtype == KvCacheDtype.I8
-    assert config.radiance.gpu_headroom_mib == 96
+    assert config.engine_type == "radiance"
+    assert config.knobs["tp"] == 1
+    assert config.knobs["max_model_len"] == 32768
+    assert config.knobs["max_num_seqs"] == 8
+    assert config.knobs["kv_cache_dtype"] == "i8"
+    assert config.knobs["gpu_headroom_mib"] == 96
+
+
+# ---------------------------------------------------------------------------
+# The service-level engine choice (per model kind)
+# ---------------------------------------------------------------------------
+
+
+def test_the_service_engine_choice_is_keyed_by_model_kind(tmp_path: Path) -> None:
+    """``service_engine_keys`` names the selection key per model kind."""
+    svc = LlamaSwapService(
+        service_ctx(
+            tmp_path,
+            options={
+                "llama_server_variant": "auto",
+                "service_engine_keys": {"gguf": "cpu"},
+            },
+        )
+    )
+    assert svc._service_engine_keys() == {"gguf": "cpu"}  # noqa: SLF001
+
+
+def test_the_legacy_variant_fills_the_gguf_kind(tmp_path: Path) -> None:
+    """The pre-registry variant setting names the GGUF kind's choice."""
+    svc = LlamaSwapService(service_ctx(tmp_path, options={"llama_server_variant": "cuda"}))
+    assert svc._service_engine_keys() == {"gguf": "cuda"}  # noqa: SLF001
+
+
+def test_the_auto_variant_leaves_the_choice_to_the_cascade(tmp_path: Path) -> None:
+    svc = LlamaSwapService(service_ctx(tmp_path, options={"llama_server_variant": "auto"}))
+    assert svc._service_engine_keys() == {}  # noqa: SLF001
+
+
+def test_the_engine_choice_names_an_option_that_exists(tmp_path: Path) -> None:
+    """A key that names no engine option fails loud before the regen."""
+    svc = LlamaSwapService(
+        service_ctx(
+            tmp_path,
+            options={
+                "llama_server_variant": "auto",
+                "service_engine_keys": {"gguf": "nope"},
+            },
+        )
+    )
+    with pytest.raises(RuntimeError, match="nope"):
+        svc._require_known_engine_keys()  # noqa: SLF001
+
+
+def test_the_install_hint_names_the_option_to_install(tmp_path: Path) -> None:
+    """The host's engine option is named when nothing is installed."""
+    svc = LlamaSwapService(service_ctx(tmp_path, options={"llama_server_variant": "auto"}))
+    hint = svc.engine_install_hint()
+    assert hint is not None
+    assert "llama-server-" in hint
+    assert "Binaries" in hint

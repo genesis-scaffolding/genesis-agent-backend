@@ -9,7 +9,7 @@ Covers :func:`evaluate_recipe`, :func:`cmd_from_evaluated`,
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import pydantic
 import pytest
@@ -26,8 +26,6 @@ from genesis_worker.services.llama_swap.engines.base import (
 )
 from genesis_worker.services.llama_swap.engines.radiance import (
     CONTAINER_CONFIG_PATH,
-    KvCacheDtype,
-    RadianceSettings,
 )
 from genesis_worker.services.llama_swap.generate_config import (
     DEFAULT_HARDCODED_FLAGS,
@@ -46,7 +44,6 @@ from genesis_worker.services.llama_swap.generate_config import (
 from genesis_worker.services.llama_swap.overrides import OverridesStore
 from genesis_worker.services.llama_swap.recipes import (
     BUNDLED_RECIPES_PATH,
-    RadianceRecipe,
     Recipe,
     Recipes,
 )
@@ -91,24 +88,34 @@ def _recipe(
     reasoning_budget: int | None = None,
     reasoning_budget_message: str | None = None,
     reasoning_effort: list[str] | None = None,
-    radiance: RadianceRecipe | None = None,
+    engine: str | None = None,
+    radiance: dict | None = None,
 ) -> Recipe:
+    """A recipe carrying the engine's knobs."""
+    knobs: dict[str, Any] = {}
+    for name_, value in (
+        ("binary", binary),
+        ("sampling", sampling),
+        ("chat_template_file", chat_template_file),
+        ("chat_template_kwargs", chat_template_kwargs),
+        ("parallel", parallel),
+        ("spec", spec),
+        ("kv_cache", kv_cache),
+        ("mmproj_offload", mmproj_offload),
+        ("ctx_min", ctx_min),
+        ("ctx_size", ctx_size),
+        ("reasoning_budget", reasoning_budget),
+        ("reasoning_budget_message", reasoning_budget_message),
+    ):
+        if value is not None:
+            knobs[name_] = value
+    if radiance:
+        knobs.update(radiance)
     return Recipe(
         name=name,
-        binary=binary,
-        sampling=sampling if sampling is not None else {},
-        chat_template_file=chat_template_file,
-        chat_template_kwargs=chat_template_kwargs if chat_template_kwargs is not None else {},
-        parallel=parallel,
-        spec=spec,
-        kv_cache=kv_cache,
-        mmproj_offload=mmproj_offload,
-        ctx_min=ctx_min,
-        ctx_size=ctx_size,
-        reasoning_budget=reasoning_budget,
-        reasoning_budget_message=reasoning_budget_message,
+        engine=engine,
+        knobs=knobs,
         reasoning_effort=reasoning_effort,
-        radiance=radiance,
     )
 
 
@@ -133,32 +140,32 @@ def _evaluate(recipe: Recipe, options: BuildOptions, **kw) -> EvaluatedConfig:
 def test_evaluate_recipe_returns_none_for_unset_fields(options: BuildOptions) -> None:
     recipe = _recipe()
     evaluated = _evaluate(recipe, options)
-    assert evaluated.parallel is None
-    assert evaluated.kv_cache is None
-    assert evaluated.ctx_min is None
-    assert evaluated.sampling == {}
+    assert evaluated.knobs.get("parallel") is None
+    assert evaluated.knobs.get("kv_cache") is None
+    assert evaluated.knobs.get("ctx_min") is None
+    assert evaluated.knobs.get("sampling") is None
 
 
 def test_evaluate_recipe_uses_recipe_values(options: BuildOptions) -> None:
     recipe = _recipe(parallel=2, kv_cache="q8_0", ctx_min=131072)
     evaluated = _evaluate(recipe, options)
-    assert evaluated.parallel == 2
-    assert evaluated.kv_cache == "q8_0"
-    assert evaluated.ctx_min == 131072
+    assert evaluated.knobs.get("parallel") == 2
+    assert evaluated.knobs.get("kv_cache") == "q8_0"
+    assert evaluated.knobs.get("ctx_min") == 131072
 
 
 def test_evaluate_recipe_override_wins(options: BuildOptions) -> None:
     recipe = _recipe(parallel=2, kv_cache="q8_0")
     evaluated = _evaluate(recipe, options, overrides={"parallel": 5, "kv_cache": "q4_0"})
-    assert evaluated.parallel == 5
-    assert evaluated.kv_cache == "q4_0"
+    assert evaluated.knobs.get("parallel") == 5
+    assert evaluated.knobs.get("kv_cache") == "q4_0"
 
 
 def test_evaluate_recipe_falls_back_to_default_recipe(options: BuildOptions) -> None:
     recipe = _recipe()  # no parallel
     default = _recipe(parallel=4)
     evaluated = _evaluate(recipe, options, default_recipe=default)
-    assert evaluated.parallel == 4
+    assert evaluated.knobs.get("parallel") == 4
     assert evaluated.provenance["parallel"] == FieldSource.DEFAULT
 
 
@@ -166,7 +173,7 @@ def test_evaluate_recipe_override_blocks_default_fallback(options: BuildOptions)
     recipe = _recipe()
     default = _recipe(parallel=4)
     evaluated = _evaluate(recipe, options, default_recipe=default, overrides={"parallel": 7})
-    assert evaluated.parallel == 7
+    assert evaluated.knobs.get("parallel") == 7
     assert evaluated.provenance["parallel"] == FieldSource.OVERRIDE
 
 
@@ -250,7 +257,7 @@ def test_kv_cache_falls_back_to_q8_0_for_large_file(options: BuildOptions) -> No
         weight_bytes=30_000_000_000,  # > 25 GB
     )
     evaluated = evaluate_recipe(recipe, large_files, entry_id="test", name="Test", options=options)
-    assert evaluated.kv_cache == "q8_0"
+    assert evaluated.knobs.get("kv_cache") == "q8_0"
 
 
 def test_mmproj_offload_falls_back_to_true_for_large_file(options: BuildOptions) -> None:
@@ -265,7 +272,7 @@ def test_mmproj_offload_falls_back_to_true_for_large_file(options: BuildOptions)
         weight_bytes=30_000_000_000,
     )
     evaluated = evaluate_recipe(recipe, large_files, entry_id="test", name="Test", options=options)
-    assert evaluated.mmproj_offload is True
+    assert evaluated.knobs.get("mmproj_offload") is True
 
 
 # ---------------------------------------------------------------------------
@@ -300,7 +307,7 @@ def test_provenance_marks_default(options: BuildOptions) -> None:
 def test_binary_from_override(options: BuildOptions) -> None:
     recipe = _recipe()
     evaluated = _evaluate(recipe, options, overrides={"binary": "/custom/path/server"})
-    assert evaluated.binary == "/custom/path/server"
+    assert evaluated.knobs.get("binary") == "/custom/path/server"
     assert evaluated.provenance["binary"] == FieldSource.OVERRIDE
 
 
@@ -308,7 +315,7 @@ def test_binary_falls_back_to_default_rel(options: BuildOptions) -> None:
     recipe = _recipe()
     evaluated = _evaluate(recipe, options)
     expected = str((options.repo_root / "vendor/llama.cpp/build/bin/llama-server").resolve())
-    assert evaluated.binary == expected
+    assert evaluated.knobs.get("binary") == expected
     assert evaluated.provenance["binary"] == FieldSource.COMPUTED
 
 
@@ -322,9 +329,9 @@ def test_the_selected_engine_binary_in_cascade(tmp_path: Path) -> None:
         engine_options=(_engine_option(default_binary),),
     )
     recipe = _recipe()
-    default_recipe = Recipe(name="default", binary="vendor/somewhere/llama-server")
+    default_recipe = Recipe(name="default", knobs={"binary": "vendor/somewhere/llama-server"})
     evaluated = _evaluate(recipe, options, default_recipe=default_recipe)
-    assert evaluated.binary == default_binary
+    assert evaluated.knobs.get("binary") == default_binary
     assert evaluated.provenance["binary"] == FieldSource.COMPUTED
 
 
@@ -333,7 +340,7 @@ def test_no_engine_option_falls_through_to_legacy(options: BuildOptions) -> None
     recipe = _recipe()
     evaluated = _evaluate(recipe, options)
     expected = str((options.repo_root / "vendor/llama.cpp/build/bin/llama-server").resolve())
-    assert evaluated.binary == expected
+    assert evaluated.knobs.get("binary") == expected
 
 
 def test_the_selected_engine_binary_loses_to_recipe_binary(tmp_path: Path) -> None:
@@ -344,7 +351,7 @@ def test_the_selected_engine_binary_loses_to_recipe_binary(tmp_path: Path) -> No
     )
     recipe = _recipe(binary="vendor/prism-llama.cpp/build/bin/llama-server")
     evaluated = _evaluate(recipe, options)
-    assert evaluated.binary == str(
+    assert evaluated.knobs.get("binary") == str(
         (tmp_path / "vendor/prism-llama.cpp/build/bin/llama-server").resolve()
     )
     assert evaluated.provenance["binary"] == FieldSource.RECIPE
@@ -424,21 +431,24 @@ def test_cmd_emits_kv_unified_even_with_recipe_binary(tmp_path: Path) -> None:
 def test_sampling_uses_recipe_dict(options: BuildOptions) -> None:
     recipe = _recipe(sampling={"temp": 0.7, "top_p": 0.9})
     evaluated = _evaluate(recipe, options)
-    assert evaluated.sampling == {"temp": 0.7, "top_p": 0.9}
+    assert evaluated.knobs.get("sampling") == {"temp": 0.7, "top_p": 0.9}
     assert evaluated.provenance["sampling"] == FieldSource.RECIPE
 
 
 def test_sampling_override_wins(options: BuildOptions) -> None:
     recipe = _recipe(sampling={"temp": 0.7})
     evaluated = _evaluate(recipe, options, overrides={"sampling": {"temp": 0.3}})
-    assert evaluated.sampling == {"temp": 0.3}
+    assert evaluated.knobs.get("sampling") == {"temp": 0.3}
     assert evaluated.provenance["sampling"] == FieldSource.OVERRIDE
 
 
 def test_chat_template_kwargs_empty_when_unset(options: BuildOptions) -> None:
     recipe = _recipe()
     evaluated = _evaluate(recipe, options)
-    assert evaluated.chat_template_kwargs is None or evaluated.chat_template_kwargs == {}
+    assert (
+        evaluated.knobs.get("chat_template_kwargs") is None
+        or evaluated.knobs.get("chat_template_kwargs") == {}
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -515,7 +525,7 @@ def test_evaluate_all_includes_overrides(tmp_path: Path) -> None:
         overrides={"llm": {"parallel": 99}},
         options=BuildOptions(repo_root=tmp_path),
     )
-    assert out["llm"].parallel == 99
+    assert out["llm"].knobs.get("parallel") == 99
     assert out["llm"].provenance["parallel"] == FieldSource.OVERRIDE
 
 
@@ -678,21 +688,21 @@ def _speech_entry(name: str, filenames: list[str]) -> ModelEntry:
 def test_evaluate_recipe_uses_ctx_size_when_set(options: BuildOptions) -> None:
     recipe = _recipe(ctx_size=40960)
     evaluated = _evaluate(recipe, options)
-    assert evaluated.ctx_size == 40960
+    assert evaluated.knobs.get("ctx_size") == 40960
     assert evaluated.provenance["ctx_size"] == FieldSource.RECIPE
 
 
 def test_evaluate_recipe_ctx_size_none_when_unset(options: BuildOptions) -> None:
     recipe = _recipe()
     evaluated = _evaluate(recipe, options)
-    assert evaluated.ctx_size is None
-    assert evaluated.provenance["ctx_size"] == FieldSource.COMPUTED
+    assert evaluated.knobs.get("ctx_size") is None
+    assert evaluated.provenance.get("ctx_size", FieldSource.COMPUTED) == FieldSource.COMPUTED
 
 
 def test_evaluate_recipe_ctx_size_override_wins(options: BuildOptions) -> None:
     recipe = _recipe(ctx_size=40960)
     evaluated = _evaluate(recipe, options, overrides={"ctx_size": 8192})
-    assert evaluated.ctx_size == 8192
+    assert evaluated.knobs.get("ctx_size") == 8192
     assert evaluated.provenance["ctx_size"] == FieldSource.OVERRIDE
 
 
@@ -702,7 +712,7 @@ def test_evaluate_recipe_ctx_size_falls_back_to_default_recipe(
     recipe = _recipe()
     default = _recipe(ctx_size=65536)
     evaluated = _evaluate(recipe, options, default_recipe=default)
-    assert evaluated.ctx_size == 65536
+    assert evaluated.knobs.get("ctx_size") == 65536
     assert evaluated.provenance["ctx_size"] == FieldSource.DEFAULT
 
 
@@ -1149,16 +1159,15 @@ def _radiance_option() -> EngineOption:
 
 
 def _radiance_options(tmp_path: Path, **overrides: object) -> BuildOptions:
-    values: dict[str, object] = {
+    deployment: dict[str, Any] = {
         "image_ref": "stilldeadcode/radiance:latest",
-        "group_gids": (("render", "992"), ("video", "44")),
         "config_dir": tmp_path / "radiance",
     }
-    values.update(overrides)
+    deployment.update(overrides)
     return BuildOptions(
         repo_root=tmp_path,
         engine_options=(_radiance_option(),),
-        radiance=RadianceSettings(**values),  # type: ignore[arg-type]
+        engine_extra={"radiance": deployment},
     )
 
 
@@ -1203,7 +1212,7 @@ def test_llama_server_mxfp4_model_keeps_bundled_qwen38_recipes(tmp_path: Path) -
         "qwen-3.8-27b-agent-long",
         "qwen-3.8-27b-agent-xhigh",
     }
-    assert all(match.recipe.engine == "llama_server" for match in matches)
+    assert all(match.recipe.engine == "llama-server" for match in matches)
 
 
 def test_radiance_mxfp4_model_resolves_to_radiance_recipe(tmp_path: Path) -> None:
@@ -1264,8 +1273,9 @@ def _evaluate_rad(
 
 def _rad_config(evaluated: EvaluatedConfig) -> dict:
     """The radiance file the entry mounts, parsed."""
-    assert evaluated.radiance_config is not None
-    document = yaml.safe_load(evaluated.radiance_config)
+    assert evaluated.command is not None
+    assert evaluated.command.sidecars
+    document = yaml.safe_load(evaluated.command.sidecars[0].content)
     assert isinstance(document, dict)
     return document
 
@@ -1325,7 +1335,8 @@ def test_rad_entry_config_names_the_entry_id(tmp_path: Path) -> None:
 
 def test_rad_entry_cmd_mounts_its_config_file(tmp_path: Path) -> None:
     evaluated = _evaluate_rad(tmp_path, _recipe())
-    assert evaluated.radiance_config_path == tmp_path / "radiance" / "qwen3-8-27b-mxfp4.yaml"
+    assert evaluated.command is not None
+    assert evaluated.command.sidecars[0].path == (tmp_path / "radiance" / "qwen3-8-27b-mxfp4.yaml")
     assert (
         f"-v {tmp_path / 'radiance' / 'qwen3-8-27b-mxfp4.yaml'}:{CONTAINER_CONFIG_PATH}:ro"
         in evaluated.cmd
@@ -1334,81 +1345,71 @@ def test_rad_entry_cmd_mounts_its_config_file(tmp_path: Path) -> None:
 
 def test_rad_entry_knobs_prefer_override_over_recipe_over_option(tmp_path: Path) -> None:
     recipe = _recipe(
-        radiance=RadianceRecipe(
-            tp=2,
-            max_model_len=16384,
-            max_num_seqs=16,
-            kv_cache_dtype=KvCacheDtype.BF16,
-            gpu_headroom_mib=128,
-        )
+        radiance={
+            "tp": 2,
+            "max_model_len": 16384,
+            "max_num_seqs": 16,
+            "kv_cache_dtype": "bf16",
+            "gpu_headroom_mib": 128,
+        }
     )
     evaluated = _evaluate_rad(
         tmp_path,
         recipe,
-        overrides={"radiance": {"tp": 4, "max_model_len": 8192}},
+        overrides={"tp": 4, "max_model_len": 8192},
     )
-    assert evaluated.radiance is not None
-    assert evaluated.radiance.tp == 4
-    assert evaluated.radiance.max_model_len == 8192
-    assert evaluated.radiance.max_num_seqs == 16
-    assert evaluated.radiance.kv_cache_dtype == KvCacheDtype.BF16
-    assert evaluated.radiance.gpu_headroom_mib == 128
+    model = _rad_model(evaluated)
+    assert model["tp"] == 4
+    assert model["max-model-len"] == 8192
+    assert model["max-num-seqs"] == 16
+    assert model["kv-cache-dtype"] == "bf16"
+    assert evaluated.knobs.get("gpu_headroom_mib") == 128
 
 
 def test_rad_entry_kv_cache_dtype_follows_the_cascade(tmp_path: Path) -> None:
-    recipe = _recipe(radiance=RadianceRecipe(kv_cache_dtype=KvCacheDtype.BF16))
+    recipe = _recipe(radiance={"kv_cache_dtype": "bf16"})
     service_value = _evaluate_rad(tmp_path, _recipe())
     recipe_value = _evaluate_rad(tmp_path, recipe)
     override_value = _evaluate_rad(
         tmp_path,
         recipe,
-        overrides={"radiance": {"kv_cache_dtype": "fp8"}},
+        overrides={"kv_cache_dtype": "fp8"},
     )
-    assert service_value.radiance is not None
-    assert recipe_value.radiance is not None
-    assert override_value.radiance is not None
-    assert service_value.radiance.kv_cache_dtype == KvCacheDtype.I8
-    assert recipe_value.radiance.kv_cache_dtype == KvCacheDtype.BF16
-    assert override_value.radiance.kv_cache_dtype == KvCacheDtype.FP8
     assert _rad_model(service_value)["kv-cache-dtype"] == "i8"
     assert _rad_model(recipe_value)["kv-cache-dtype"] == "bf16"
     assert _rad_model(override_value)["kv-cache-dtype"] == "fp8"
 
 
 def test_rad_entry_tp_follows_the_cascade(tmp_path: Path) -> None:
-    recipe = _recipe(radiance=RadianceRecipe(tp=2))
+    recipe = _recipe(radiance={"tp": 2})
     service_value = _evaluate_rad(tmp_path, _recipe())
     recipe_value = _evaluate_rad(tmp_path, recipe)
     override_value = _evaluate_rad(
         tmp_path,
         recipe,
-        overrides={"radiance": {"tp": 4}},
+        overrides={"tp": 4},
     )
-    assert service_value.radiance is not None
-    assert recipe_value.radiance is not None
-    assert override_value.radiance is not None
-    assert service_value.radiance.tp == 1
-    assert recipe_value.radiance.tp == 2
-    assert override_value.radiance.tp == 4
+    assert _rad_model(service_value)["tp"] == 1
+    assert _rad_model(recipe_value)["tp"] == 2
     assert _rad_model(override_value)["tp"] == 4
 
 
 def test_rad_entry_extra_config_lands_in_the_config_file(tmp_path: Path) -> None:
-    recipe = _recipe(radiance=RadianceRecipe(extra_config={"prefix-cache-mib": 1024}))
+    recipe = _recipe(radiance={"extra_config": {"prefix-cache-mib": 1024}})
     evaluated = _evaluate_rad(tmp_path, recipe)
     assert _rad_model(evaluated)["prefix-cache-mib"] == 1024
 
 
 def test_rad_entry_max_model_len_lands_in_ctx_size(tmp_path: Path) -> None:
-    recipe = _recipe(radiance=RadianceRecipe(max_model_len=16384))
+    recipe = _recipe(radiance={"max_model_len": 16384})
     evaluated = _evaluate_rad(tmp_path, recipe)
-    assert evaluated.ctx_size == 16384
+    assert evaluated.agent.context_window == 16384
 
 
 def test_rad_entry_max_model_len_zero_uses_model_training_context(tmp_path: Path) -> None:
-    recipe = _recipe(radiance=RadianceRecipe(max_model_len=0))
+    recipe = _recipe(radiance={"max_model_len": 0})
     evaluated = _evaluate_rad(tmp_path, recipe)
-    assert evaluated.ctx_size == 0
+    assert evaluated.agent.context_window == 0
     assert _rad_model(evaluated)["max-model-len"] == 0
 
 
@@ -1418,12 +1419,12 @@ def test_rad_entry_ignores_llama_server_recipe_fields(tmp_path: Path) -> None:
         ctx_min=131072,
         ctx_size=4096,
         mmproj_offload=True,
-        radiance=RadianceRecipe(max_model_len=32768),
+        radiance={"max_model_len": 32768},
     )
     evaluated = _evaluate_rad(tmp_path, recipe)
-    assert evaluated.parallel is None
-    assert evaluated.ctx_min is None
-    assert evaluated.mmproj_offload is None
+    assert evaluated.knobs.get("parallel") is None
+    assert evaluated.knobs.get("ctx_min") is None
+    assert evaluated.knobs.get("mmproj_offload") is None
     assert "--parallel" not in evaluated.cmd
     assert "--fit-ctx" not in evaluated.cmd
     assert " -c " not in evaluated.cmd
@@ -1451,17 +1452,18 @@ def test_rad_entry_reasoning_effort_cascade(tmp_path: Path) -> None:
 
 
 def test_rad_entry_ignores_the_llama_server_kv_cache_vocabulary(tmp_path: Path) -> None:
-    recipe = _recipe(kv_cache="q4_0", radiance=RadianceRecipe(kv_cache_dtype=KvCacheDtype.FP8))
+    recipe = _recipe(kv_cache="q4_0", radiance={"kv_cache_dtype": "fp8"})
     evaluated = _evaluate_rad(tmp_path, recipe)
-    assert evaluated.kv_cache is None
+    assert evaluated.knobs.get("kv_cache") is None
     assert "q4_0" not in evaluated.cmd
-    assert "q4_0" not in str(evaluated.radiance_config)
+    assert evaluated.command is not None
+    assert "q4_0" not in str(evaluated.command.sidecars[0].content)
     assert _rad_model(evaluated)["kv-cache-dtype"] == "fp8"
 
 
 def test_invalid_radiance_override_skips_only_that_entry(tmp_path: Path) -> None:
     overrides_path = tmp_path / "overrides.yaml"
-    overrides_path.write_text("entries:\n  bad-rad:\n    radiance:\n      kv_cache_dtype: q4_0\n")
+    overrides_path.write_text("entries:\n  bad-rad:\n    kv_cache_dtype: q4_0\n")
     overrides = OverridesStore(overrides_path).load()
     catalog = Catalog(
         root="/tmp/vault",
@@ -1490,7 +1492,7 @@ def test_llama_server_entry_is_unchanged_by_the_engine_branch(tmp_path: Path) ->
     recipe = _recipe(
         parallel=2,
         ctx_size=4096,
-        radiance=RadianceRecipe(tp=4, kv_cache_dtype=KvCacheDtype.FP8),
+        radiance={"tp": 4, "kv_cache_dtype": "fp8"},
     )
     files = detect_file_sets(_entry())[0]
     evaluated = evaluate_recipe(

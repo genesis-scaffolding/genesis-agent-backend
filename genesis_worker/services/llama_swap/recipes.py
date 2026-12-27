@@ -3,11 +3,14 @@
 Loaded from two sources, in order: the bundled ``data/recipes.yaml`` and an
 optional user overlay beside the generated config. Each recipe carries its
 ``source`` (which file it came from) so provenance rides the resolver.
+
+A recipe names the engine type it configures and carries that engine's
+knobs. The payload is engine-agnostic: the core never names a knob, the
+engine's own spec validates it.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,39 +19,16 @@ import yaml
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from ...contracts.host import ComputeDevice
+from .engines import engine_types_for_kind, known_engine_types
 from .engines.base import ModelKind
-from .engines.radiance import KvCacheDtype
 
 BUNDLED_RECIPES_PATH = Path(__file__).parent / "data" / "recipes.yaml"
 
-# The recipe's engine tag, in the vocabulary the bundled recipes use.
-# The engine-type migration replaces the tag with the engine type; until
-# then the tag names the model kind the recipe applies to.
-_RECIPE_ENGINE_TAGS: Mapping[ModelKind, str] = {
-    ModelKind.GGUF: "llama_server",
-    ModelKind.RAD: "radiance",
-}
-
-# The engine type each recipe tag names, in the registry's vocabulary.
-# The recipe migration (the knob payload) replaces the tag with the
-# engine type itself and drops this map.
-_TAG_ENGINE_TYPES: Mapping[str, str] = {
+# The engine tags the pre-registry recipes used. A recipe that still
+# carries one is migrated on load.
+_LEGACY_ENGINE_TAGS: dict[str, str] = {
     "llama_server": "llama-server",
-    "radiance": "radiance",
 }
-
-
-class RadianceRecipe(BaseModel):
-    """Tuning profile for a radiance model family."""
-
-    tp: int | None = Field(default=None, ge=1)
-    max_model_len: int | None = Field(default=None, ge=0)
-    max_num_seqs: int | None = Field(default=None, ge=1)
-    kv_cache_dtype: KvCacheDtype | None = None
-    gpu_headroom_mib: int | None = Field(default=None, ge=0)
-    # Radiance settings this plugin does not model, as the YAML keys of the
-    # model's entry.
-    extra_config: dict[str, Any] = Field(default_factory=dict)
 
 
 class RecipesStore:
@@ -125,27 +105,17 @@ class RecipesOverlayStore:
 
 
 class Recipe(BaseModel):
-    """One recipe entry, plus the recipe's name as a field."""
+    """One recipe entry: the engine type it configures and its knobs."""
 
     name: str
     source: str = "bundled"  # "bundled" | "override" — set at load/merge time
     match: str | None = None
-    # The engine tag: the model kind this recipe applies to. It becomes
-    # the engine type when the recipe payload migrates.
+    # The engine type this recipe configures. It gates which models the
+    # recipe applies to: the engine's module declares the model kinds it
+    # serves. ``None`` = the recipe applies to every kind.
     engine: str | None = None
-    binary: str | None = None
-    sampling: dict[str, Any] = Field(default_factory=dict)
-    chat_template_file: str | None = None
-    chat_template_kwargs: dict[str, Any] = Field(default_factory=dict)
-    parallel: int | None = None
-    spec: dict[str, Any] | None = None
-    extra_flags: list[str] = Field(default_factory=list)
-    kv_cache: str | None = None
-    mmproj_offload: bool | None = None
-    ctx_min: int | None = None
-    ctx_size: int | None = None
-    reasoning_budget: int | None = None
-    reasoning_budget_message: str | None = None
+    # The engine's knobs. The module validates them against its own spec.
+    knobs: dict[str, Any] = Field(default_factory=dict)
     # Accepted reasoning_effort values of the model's chat template (e.g.
     # [none, minimal, low, high, xhigh]). Engine-agnostic core metadata:
     # consumed by the pi export (thinkingLevelMap) only; llama-swap never
@@ -155,7 +125,6 @@ class Recipe(BaseModel):
     # service-level ``default_device`` (or the smart auto-pick).
     # ADR-039.
     device: ComputeDevice | None = None
-    radiance: RadianceRecipe | None = None
 
     @model_validator(mode="after")
     def _check_reasoning_effort(self) -> Recipe:
@@ -167,6 +136,18 @@ class Recipe(BaseModel):
         if len(set(lowered)) != len(lowered):
             raise ValueError("reasoning_effort must not contain duplicates")
         return self
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_engine_tag(cls, data: Any) -> Any:
+        """The pre-registry engine tags become engine types."""
+        if isinstance(data, dict):
+            engine = data.get("engine")
+            if isinstance(engine, str):
+                migrated = _LEGACY_ENGINE_TAGS.get(engine, engine)
+                if migrated != engine:
+                    data = {**data, "engine": migrated}
+        return data
 
 
 class Recipes(BaseModel):
@@ -192,6 +173,7 @@ class Recipes(BaseModel):
             body = dict(body or {})
             body.pop("source", None)  # source is stamped, never user-set
             r = Recipe(name=name, source=source, **body)
+            _check_engine_type(r)
             if r.match is None or not str(r.match).strip():
                 default = r
             else:
@@ -201,18 +183,18 @@ class Recipes(BaseModel):
     def resolve(self, model_name: str, *, model_kind: ModelKind | None = None) -> ResolvedRecipes:
         """Return which recipes match this model and which keyword won.
 
-        When ``model_kind`` is supplied, recipes tagged for another kind
-        are excluded before the longest-match rule. Untagged recipes apply
-        to every kind. Omitting ``model_kind`` preserves the historical
-        behaviour of considering every recipe.
+        A recipe tagged with an engine type applies to the model kinds
+        that engine's module serves. Untagged recipes apply to every kind.
+        Omitting ``model_kind`` preserves the historical behaviour of
+        considering every recipe.
         """
         base = model_name.split("/", 1)[-1] if "/" in model_name else model_name
         norm_model = _normalize(base)
-        tag = _RECIPE_ENGINE_TAGS.get(model_kind) if model_kind is not None else None
+        allowed = engine_types_for_kind(model_kind.value) if model_kind is not None else None
 
         matched: list[tuple[Recipe, str]] = []
         for recipe in self.matchable:
-            if tag is not None and recipe.engine is not None and recipe.engine != tag:
+            if allowed is not None and recipe.engine is not None and recipe.engine not in allowed:
                 continue
             kw_field = (recipe.match or "").strip()
             if not kw_field:
@@ -223,7 +205,9 @@ class Recipes(BaseModel):
 
         if not matched:
             if self.default is None or (
-                tag is not None and self.default.engine is not None and self.default.engine != tag
+                allowed is not None
+                and self.default.engine is not None
+                and self.default.engine not in allowed
             ):
                 return ResolvedRecipes(matched=[], winner_keyword="", winner_recipe=None)
             return ResolvedRecipes(
@@ -250,15 +234,24 @@ class Recipes(BaseModel):
         )
 
 
-def recipe_engine_type(recipe: Recipe) -> str | None:
-    """The engine type a recipe names, in the registry's vocabulary.
-
-    ``None`` when the recipe names no engine or names one the registry
-    does not know.
-    """
+def _check_engine_type(recipe: Recipe) -> None:
+    """The recipe's engine type must be one the registry knows."""
     if recipe.engine is None:
-        return None
-    return _TAG_ENGINE_TYPES.get(recipe.engine)
+        return
+    if recipe.engine not in known_engine_types():
+        known = ", ".join(known_engine_types())
+        raise ValueError(
+            f"recipe {recipe.name!r} names the unknown engine type {recipe.engine!r}; "
+            f"known types: {known}"
+        )
+
+
+def recipe_engine_type(recipe: Recipe) -> str | None:
+    """The engine type a recipe names.
+
+    ``None`` when the recipe names no engine.
+    """
+    return recipe.engine
 
 
 def merge_recipes(base: Recipes, overlay: Recipes) -> Recipes:
@@ -333,7 +326,6 @@ def delete_recipe_from_overlay(path: Path, name: str) -> None:
 
 __all__ = [
     "BUNDLED_RECIPES_PATH",
-    "RadianceRecipe",
     "Recipe",
     "Recipes",
     "RecipesOverlayStore",

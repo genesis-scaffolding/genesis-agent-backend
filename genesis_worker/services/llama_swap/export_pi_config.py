@@ -134,10 +134,9 @@ def _build_model(entry_id: str, cfg: EvaluatedConfig, *, prefix: str | None = No
     model: dict = {
         "id": f"{prefix}/{entry_id}" if prefix else entry_id,
         "name": f"{prefix}/{cfg.name}" if prefix else cfg.name,
-        "input": ["text", "image"] if cfg.files.mmproj else ["text"],
-        # Priority: ctx_size (cap) > ctx_min (floor) > fallback.
-        # The caller has already decided what gets emitted to the cmd;
-        # pi just needs a single number.
+        "input": ["text", "image"] if cfg.agent.has_vision else ["text"],
+        # The context window is the engine's answer: it knows which of
+        # its knobs carries the model's context.
         "contextWindow": _context_window(cfg),
         "maxTokens": DEFAULT_MAX_TOKENS,
         "reasoning": _reasoning(entry_id, cfg),
@@ -158,7 +157,7 @@ def _thinking_level_map(entry_id: str, cfg: EvaluatedConfig) -> dict | None:
     """
     if not _reasoning(entry_id, cfg):
         return None
-    vocabulary = cfg.reasoning_effort
+    vocabulary = cfg.agent.reasoning_vocabulary
     if not vocabulary:
         vocabulary = DEFAULT_REASONING_VOCABULARY
     accepted = {str(v).lower() for v in vocabulary}
@@ -177,17 +176,12 @@ def _thinking_level_map(entry_id: str, cfg: EvaluatedConfig) -> dict | None:
 
 
 def _context_window(cfg: EvaluatedConfig) -> int:
-    if cfg.ctx_size is not None:
-        return cfg.ctx_size
-    if cfg.ctx_min is not None:
-        return cfg.ctx_min
-    return DEFAULT_CONTEXT_WINDOW
+    return cfg.agent.context_window or DEFAULT_CONTEXT_WINDOW
 
 
 def _reasoning(entry_id: str, cfg: EvaluatedConfig) -> bool:
     """False only when thinking is explicitly disabled or the id says instruct."""
-    ctk = cfg.chat_template_kwargs or {}
-    if ctk.get("enable_thinking") is False:
+    if cfg.agent.thinking_disabled:
         return False
     return INSTRUCT_TOKEN not in entry_id.lower()
 

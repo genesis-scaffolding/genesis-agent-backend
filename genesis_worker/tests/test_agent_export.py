@@ -39,14 +39,14 @@ def _cfg(
     The fields exercised here are the ones the pi exporter reads.
     Everything else is left at sensible defaults.
     """
+    from genesis_worker.services.llama_swap.engines.base import AgentModelInfo
     from genesis_worker.services.llama_swap.generate_config import DetectedFileSet
 
+    kwargs = chat_template_kwargs or {}
     return EvaluatedConfig(
-        chat_template_kwargs=chat_template_kwargs if chat_template_kwargs is not None else {},  # type: ignore[arg-type]
         name=name or entry_id,
         entry_id=entry_id,
         matched_recipe=None,
-        binary="ignored",
         files=DetectedFileSet(
             main=Path("/tmp/m.gguf"),
             filename=f"{entry_id}.gguf",
@@ -55,18 +55,15 @@ def _cfg(
             is_mtp=False,
             weight_bytes=0,
         ),
-        kv_cache=None,
-        mmproj_offload=None,
-        spec=None,
-        ctx_min=ctx_min,
-        parallel=None,
-        reasoning_budget=None,
-        reasoning_budget_message=None,
-        chat_template_file=None,
-        sampling={},
+        knobs={},
         provenance={},
         cmd="",
-        ctx_size=ctx_size,
+        agent=AgentModelInfo(
+            context_window=ctx_size if ctx_size is not None else ctx_min,
+            has_vision=mmproj,
+            reasoning_vocabulary=tuple(reasoning_effort or ()),
+            thinking_disabled=kwargs.get("enable_thinking") is False,
+        ),
         reasoning_effort=reasoning_effort,
     )
 

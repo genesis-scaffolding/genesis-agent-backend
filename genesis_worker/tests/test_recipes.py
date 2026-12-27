@@ -32,42 +32,54 @@ def recipes_yaml(tmp_path: Path) -> Path:
     body = {
         "recipes": {
             "default": {
-                "binary": "vendor/llama.cpp/build/bin/llama-server",
-                "ctx_min": 131072,
-                "parallel": 1,
-                "sampling": {"temp": 0.8, "top_p": 0.95, "top_k": 40},
+                "knobs": {
+                    "binary": "vendor/llama.cpp/build/bin/llama-server",
+                    "ctx_min": 131072,
+                    "parallel": 1,
+                    "sampling": {"temp": 0.8, "top_p": 0.95, "top_k": 40},
+                },
             },
             "qwen3.6-thinking": {
                 "match": "qwen3.6",
-                "sampling": {"temp": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
-                "chat_template_kwargs": {"preserve_thinking": True},
-                "spec": {"type": "draft-mtp", "n_max": 2},
-                "reasoning_budget": 12288,
+                "knobs": {
+                    "sampling": {"temp": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
+                    "chat_template_kwargs": {"preserve_thinking": True},
+                    "spec": {"type": "draft-mtp", "n_max": 2},
+                    "reasoning_budget": 12288,
+                },
             },
             "qwen3.6-instruct": {
                 "match": "qwen3.6",
-                "sampling": {"temp": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5},
-                "chat_template_kwargs": {"enable_thinking": False},
-                "spec": {"type": "draft-mtp", "n_max": 2, "p_min": 0.75},
-                "reasoning_budget": 0,
+                "knobs": {
+                    "sampling": {"temp": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5},
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "spec": {"type": "draft-mtp", "n_max": 2, "p_min": 0.75},
+                    "reasoning_budget": 0,
+                },
             },
             "qwen3.6-27b-thinking": {
                 "match": "qwen3.6-27b",
-                "sampling": {"temp": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
-                "kv_cache": "q8_0",
-                "mmproj_offload": True,
+                "knobs": {
+                    "sampling": {"temp": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
+                    "kv_cache": "q8_0",
+                    "mmproj_offload": True,
+                },
             },
             "bonsai": {
                 "match": "bonsai",
-                "binary": "vendor/prism-llama.cpp/build/bin/llama-server",
-                "sampling": {"temp": 0.7, "top_p": 0.95, "top_k": 20},
-                "kv_cache": "q8_0",
-                "ctx_min": 150000,
+                "knobs": {
+                    "binary": "vendor/prism-llama.cpp/build/bin/llama-server",
+                    "sampling": {"temp": 0.7, "top_p": 0.95, "top_k": 20},
+                    "kv_cache": "q8_0",
+                    "ctx_min": 150000,
+                },
             },
             "lfm2": {
                 "match": "lfm2",
-                "sampling": {"temp": 0.1, "top_k": 50, "repeat_penalty": 1.1},
-                "ctx_min": 131072,
+                "knobs": {
+                    "sampling": {"temp": 0.1, "top_k": 50, "repeat_penalty": 1.1},
+                    "ctx_min": 131072,
+                },
             },
         },
     }
@@ -112,7 +124,7 @@ def test_resolve_bonsai_uses_bonsai_recipe(recipes_yaml: Path) -> None:
     assert res.winner_keyword == "bonsai"
     assert res.winner_recipe is not None
     assert res.winner_recipe.name == "bonsai"
-    assert res.winner_recipe.binary == "vendor/prism-llama.cpp/build/bin/llama-server"
+    assert res.winner_recipe.knobs["binary"] == "vendor/prism-llama.cpp/build/bin/llama-server"
 
 
 def test_resolve_unknown_falls_back_to_default(recipes_yaml: Path) -> None:
@@ -132,7 +144,7 @@ def test_resolve_handles_dots_and_underscores(recipes_yaml: Path) -> None:
 
 def test_resolve_uses_default_when_no_recipes_match(tmp_path: Path) -> None:
     path = tmp_path / "recipes.yaml"
-    path.write_text(yaml.safe_dump({"recipes": {"default": {"ctx_min": 8192}}}))
+    path.write_text(yaml.safe_dump({"recipes": {"default": {"knobs": {"ctx_min": 8192}}}}))
     r = Recipes.load(path)
     res = r.resolve("anything")
     assert res.winner_keyword == "default"
@@ -154,9 +166,9 @@ def test_merge_recipes_overrides_by_name_and_appends_new(tmp_path: Path) -> None
         _recipes_yaml(
             tmp_path / "base.yaml",
             {
-                "default": {"ctx_min": 8192},
-                "alpha": {"match": "alpha", "ctx_min": 1},
-                "beta": {"match": "beta", "ctx_min": 2},
+                "default": {"knobs": {"ctx_min": 8192}},
+                "alpha": {"match": "alpha", "knobs": {"ctx_min": 1}},
+                "beta": {"match": "beta", "knobs": {"ctx_min": 2}},
             },
         )
     )
@@ -164,8 +176,8 @@ def test_merge_recipes_overrides_by_name_and_appends_new(tmp_path: Path) -> None
         _recipes_yaml(
             tmp_path / "overlay.yaml",
             {
-                "alpha": {"match": "alpha", "ctx_min": 99},
-                "gamma": {"match": "gamma", "ctx_min": 3},
+                "alpha": {"match": "alpha", "knobs": {"ctx_min": 99}},
+                "gamma": {"match": "gamma", "knobs": {"ctx_min": 3}},
             },
         ),
         source="override",
@@ -173,39 +185,45 @@ def test_merge_recipes_overrides_by_name_and_appends_new(tmp_path: Path) -> None
     merged = merge_recipes(base, overlay)
     by_name = {r.name: r for r in merged.matchable}
     assert [r.name for r in merged.matchable] == ["alpha", "beta", "gamma"]
-    assert by_name["alpha"].ctx_min == 99
+    assert by_name["alpha"].knobs["ctx_min"] == 99
     assert by_name["alpha"].source == "override"
-    assert by_name["beta"].ctx_min == 2
+    assert by_name["beta"].knobs["ctx_min"] == 2
     assert by_name["beta"].source == "bundled"
     assert by_name["gamma"].source == "override"
 
 
 def test_merge_recipes_overlay_default_replaces(tmp_path: Path) -> None:
-    base = Recipes.load(_recipes_yaml(tmp_path / "base.yaml", {"default": {"ctx_min": 1}}))
+    base = Recipes.load(
+        _recipes_yaml(tmp_path / "base.yaml", {"default": {"knobs": {"ctx_min": 1}}})
+    )
     overlay = Recipes.load(
-        _recipes_yaml(tmp_path / "overlay.yaml", {"default": {"ctx_min": 2}}),
+        _recipes_yaml(tmp_path / "overlay.yaml", {"default": {"knobs": {"ctx_min": 2}}}),
         source="override",
     )
     merged = merge_recipes(base, overlay)
     assert merged.default is not None
-    assert merged.default.ctx_min == 2
+    assert merged.default.knobs["ctx_min"] == 2
     assert merged.default.source == "override"
 
 
 def test_merge_recipes_keeps_base_default_when_overlay_has_none(tmp_path: Path) -> None:
-    base = Recipes.load(_recipes_yaml(tmp_path / "base.yaml", {"default": {"ctx_min": 1}}))
+    base = Recipes.load(
+        _recipes_yaml(tmp_path / "base.yaml", {"default": {"knobs": {"ctx_min": 1}}})
+    )
     overlay = Recipes.load(
         _recipes_yaml(tmp_path / "overlay.yaml", {"solo": {"match": "solo"}}),
         source="override",
     )
     merged = merge_recipes(base, overlay)
     assert merged.default is not None
-    assert merged.default.ctx_min == 1
+    assert merged.default.knobs["ctx_min"] == 1
     assert merged.default.source == "bundled"
 
 
 def test_resolve_preserves_source(tmp_path: Path) -> None:
-    base = Recipes.load(_recipes_yaml(tmp_path / "base.yaml", {"default": {"ctx_min": 1}}))
+    base = Recipes.load(
+        _recipes_yaml(tmp_path / "base.yaml", {"default": {"knobs": {"ctx_min": 1}}})
+    )
     overlay = Recipes.load(
         _recipes_yaml(tmp_path / "overlay.yaml", {"solo": {"match": "solo"}}),
         source="override",

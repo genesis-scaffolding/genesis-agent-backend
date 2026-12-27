@@ -12,7 +12,6 @@ from pathlib import Path
 import yaml
 
 from genesis_worker.contracts.catalog import Catalog, ModelEntry, ModelPiece
-from genesis_worker.services.llama_swap.engines.radiance import RadianceSettings
 from genesis_worker.services.llama_swap.generate_config import (
     SIDECAR_KEY,
     BuildOptions,
@@ -151,11 +150,12 @@ def _radiance_catalog() -> Catalog:
 def _radiance_entries(tmp_path: Path) -> list[tuple[str, dict]]:
     options = BuildOptions(
         repo_root=tmp_path,
-        radiance=RadianceSettings(
-            image_ref="stilldeadcode/radiance:latest",
-            group_gids=(("render", "992"), ("video", "44")),
-            config_dir=tmp_path / "radiance",
-        ),
+        engine_extra={
+            "radiance": {
+                "image_ref": "stilldeadcode/radiance:latest",
+                "config_dir": tmp_path / "radiance",
+            }
+        },
     )
     recipes = Recipes(
         default=Recipe(name="default"),
@@ -232,12 +232,13 @@ def test_rad_entry_hash_moves_when_the_knobs_change(tmp_path: Path) -> None:
 
     options = BuildOptions(
         repo_root=tmp_path,
-        radiance=RadianceSettings(
-            image_ref="stilldeadcode/radiance:latest",
-            group_gids=(("render", "992"), ("video", "44")),
-            config_dir=tmp_path / "radiance",
-            max_model_len=65536,
-        ),
+        engine_knobs={"radiance": {"max_model_len": 65536}},
+        engine_extra={
+            "radiance": {
+                "image_ref": "stilldeadcode/radiance:latest",
+                "config_dir": tmp_path / "radiance",
+            }
+        },
     )
     recipes = Recipes(
         default=Recipe(name="default"),

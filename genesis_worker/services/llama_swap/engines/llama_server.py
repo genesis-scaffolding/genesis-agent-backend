@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import shlex
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from ....contracts import ComputeDevice
@@ -26,6 +27,17 @@ from .knobs import EngineKnob, EngineKnobSpec, FieldSource
 
 # The KV cache types llama-server's ``-ctk`` / ``-ctv`` flags accept.
 KV_CACHE_TYPES = ("q8_0", "q4_0")
+
+# Resource policy thresholds (bytes). When a model's weight size exceeds
+# one of these, the corresponding VRAM-saver flag is added. These are
+# machine-dependent (would change if you swapped GPUs), not model-
+# dependent, so they live in code rather than in recipes.yaml.
+DEFAULT_KV_QUANT_OVER = 25_000_000_000  # add -ctk q8_0 -ctv q8_0 above this
+DEFAULT_MMPROJ_OFFLOAD_OVER = 25_000_000_000  # add --no-mmproj-offload above this
+
+# Where a recipe's relative chat-template path resolves: the plugin's
+# bundled data directory, beside the recipes file itself.
+DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
 # Flags always injected into every generated llama-server cmd. These are the
 # service-level "contract" flags: ``--port ${PORT}`` / ``--host 127.0.0.1``
@@ -72,6 +84,14 @@ def env_for(backend: str | None, device: ComputeDevice | None) -> tuple[str, ...
     return (entry,) if entry is not None else ()
 
 
+def resolve_template_file(path: str) -> str:
+    """A relative chat-template path resolves from the bundled recipes directory."""
+    candidate = Path(path)
+    if candidate.is_absolute():
+        return str(candidate)
+    return str((DATA_DIR / candidate).resolve())
+
+
 class LlamaServerEngine(EngineModule):
     """The llama-server engine: GGUF models served by llama-server."""
 
@@ -84,8 +104,9 @@ class LlamaServerEngine(EngineModule):
                 EngineKnob(
                     name="binary",
                     label="Binary",
-                    kind="str",
+                    kind="path",
                     per_model=True,
+                    cascades_to_default=False,
                     help="An explicit llama-server binary path. Overrides the installed variant.",
                 ),
                 EngineKnob(
@@ -129,13 +150,26 @@ class LlamaServerEngine(EngineModule):
                 EngineKnob(
                     name="spec",
                     label="Draft spec",
-                    kind="mapping",
+                    kind="model",
+                    fields=(
+                        EngineKnob(name="type", label="Type", kind="str"),
+                        EngineKnob(name="n_max", label="Drafts", kind="int", minimum=1),
+                        EngineKnob(
+                            name="p_min",
+                            label="Acceptance",
+                            kind="float",
+                            minimum=0.0,
+                            maximum=1.0,
+                        ),
+                    ),
+                    cascades_to_default=False,
                     help="The speculative decoding spec (--spec-type draft-mtp).",
                 ),
                 EngineKnob(
                     name="sampling",
                     label="Sampling",
                     kind="mapping",
+                    cascades_to_default=False,
                     help="The sampling flags (--temp, --top-p, --top-k, ...).",
                 ),
                 EngineKnob(
@@ -148,6 +182,7 @@ class LlamaServerEngine(EngineModule):
                     name="chat_template_kwargs",
                     label="Chat template kwargs",
                     kind="mapping",
+                    cascades_to_default=False,
                     help="The kwargs passed to the chat template.",
                 ),
                 EngineKnob(
@@ -172,15 +207,40 @@ class LlamaServerEngine(EngineModule):
             )
         )
 
+    def computed_knobs(self, request: EngineRenderRequest) -> Mapping[str, Any]:
+        """The artefact this option runs and the size-based fallbacks."""
+        computed: dict[str, Any] = {}
+        binary = request.identity.ref if request.identity is not None else None
+        if not binary:
+            binary = request.extra.get("legacy_binary_rel")
+        if binary:
+            computed["binary"] = str(binary)
+        files = request.files
+        if files is None:
+            return computed
+        kv_over = int(request.extra.get("kv_quant_over", DEFAULT_KV_QUANT_OVER))
+        mmproj_over = int(request.extra.get("mmproj_offload_over", DEFAULT_MMPROJ_OFFLOAD_OVER))
+        if files.weight_bytes > kv_over:
+            computed["kv_cache"] = "q8_0"
+        if files.weight_bytes > mmproj_over:
+            computed["mmproj_offload"] = True
+        return computed
+
     def render(self, request: EngineRenderRequest) -> EngineCommand:
-        if request.identity.deployment is Deployment.CONTAINER:
+        if request.identity is not None and request.identity.deployment is Deployment.CONTAINER:
             raise NotImplementedError(
                 "the llama-server container deployment lands with the image switch"
             )
         files = request.files
         if files is None:
             raise ValueError("the llama-server engine needs the model's files")
-        binary = request.knobs.get("binary") or request.identity.ref
+        binary = request.knobs.get("binary")
+        if not binary and request.identity is not None:
+            binary = request.identity.ref
+        if not binary:
+            raise ValueError(
+                "no llama-server binary for this model — install one via the Binaries page"
+            )
         cmd = render_llama_server_cmd(
             binary=str(binary),
             files=files,
@@ -198,11 +258,13 @@ class LlamaServerEngine(EngineModule):
     def agent_export(self, request: EngineRenderRequest) -> AgentModelInfo:
         context_window = _first_int(request.knobs, ("ctx_size", "ctx_min"))
         has_vision = request.files is not None and request.files.mmproj is not None
-        vocabulary = request.knobs.get("reasoning_effort") or ()
+        vocabulary = request.extra.get("reasoning_effort") or ()
+        template_kwargs = request.knobs.get("chat_template_kwargs") or {}
         return AgentModelInfo(
             context_window=context_window,
             has_vision=has_vision,
             reasoning_vocabulary=tuple(str(word) for word in vocabulary),
+            thinking_disabled=template_kwargs.get("enable_thinking") is False,
         )
 
 
@@ -279,7 +341,9 @@ def render_llama_server_cmd(
 
     chat_template_file = knobs.get("chat_template_file")
     if chat_template_file:
-        sections.append(f"  --chat-template-file {chat_template_file} \\")
+        sections.append(
+            f"  --chat-template-file {resolve_template_file(str(chat_template_file))} \\"
+        )
 
     sampling = knobs.get("sampling")
     if sampling:
@@ -317,10 +381,14 @@ ENGINE_MODULE = LlamaServerEngine()
 
 
 __all__ = [
+    "DATA_DIR",
     "DEFAULT_HARDCODED_FLAGS",
+    "DEFAULT_KV_QUANT_OVER",
+    "DEFAULT_MMPROJ_OFFLOAD_OVER",
     "ENGINE_MODULE",
     "KV_CACHE_TYPES",
     "LlamaServerEngine",
     "env_for",
     "render_llama_server_cmd",
+    "resolve_template_file",
 ]
