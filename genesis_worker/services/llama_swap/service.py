@@ -626,6 +626,17 @@ class LlamaSwapService(InferenceService):
                 keys.setdefault(kind, variant)
         return keys
 
+    def engine_options_for_kind(self, kind: str) -> list[EngineOption]:
+        """The engine options the config generator may choose for this kind.
+
+        The legacy path keeps the framework-managed binaries out of the
+        cascade, so the config editor does not offer an engine the
+        generator would ignore.
+        """
+        return [
+            option for option in self._generation_engine_options() if kind in option.model_kinds
+        ]
+
     def _generation_engine_options(self) -> tuple[EngineOption, ...]:
         """The engine options the config generator may choose from.
 

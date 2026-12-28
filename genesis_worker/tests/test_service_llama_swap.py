@@ -1390,6 +1390,14 @@ def test_the_legacy_path_excludes_the_legacy_engine_not_the_kind(
     assert svc._generation_engine_options() == (other,)  # noqa: SLF001
 
 
+def test_the_offered_engines_are_the_ones_the_generator_can_use(tmp_path: Path) -> None:
+    """The legacy path keeps the managed binaries out: do not offer them."""
+    svc = LlamaSwapService(service_ctx(tmp_path, options={"llama_server_variant": None}))
+
+    assert [option.name for option in svc.engine_options_for_kind("gguf")] == []
+    assert [option.name for option in svc.engine_options_for_kind("rad")] == ["radiance"]
+
+
 def test_the_legacy_variant_fills_the_kinds_of_the_legacy_engine(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

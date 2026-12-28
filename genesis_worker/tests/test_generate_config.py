@@ -2064,6 +2064,29 @@ def test_the_resolver_picks_one_recipe_for_a_two_engine_family(
     assert any("qwen4-35b-llamacpp2" in str(item.message) for item in record)
 
 
+def test_the_legacy_path_reports_an_ignored_engine_override(tmp_path: Path) -> None:
+    """No engine option serves the kind: the override cannot be honoured.
+
+    The legacy path keeps the managed binaries out of the cascade, so
+    an override naming one is ignored — and says so.
+    """
+    report = evaluate_all_report(
+        _family_catalog(),
+        Recipes(default=Recipe(name="default"), matchable=[]),
+        overrides={"qwen4-35b-a3b": {"engine": "cuda"}},
+        options=BuildOptions(repo_root=tmp_path),
+    )
+
+    assert not report.errors
+    config = report.configs["qwen4-35b-a3b"]
+    selection = config.engine_selection
+    assert selection is not None
+    assert selection.option is None
+    warnings = " ".join(selection.warnings)
+    assert "cuda" in warnings
+    assert "ignored" in warnings
+
+
 def test_the_override_wins_and_the_recipe_knobs_are_dropped(
     two_engines: None, tmp_path: Path
 ) -> None:

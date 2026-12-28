@@ -917,7 +917,19 @@ def _select_engine(
     candidates = [option for option in options.engine_options if kind in option.model_kinds]
     if not candidates:
         # No engine option serves this model kind: the legacy binary path.
-        return EngineSelection(None, "default")
+        override = overrides.get(ENGINE_OVERRIDE_KEY)
+        if not override:
+            return EngineSelection(None, "default")
+        return EngineSelection(
+            None,
+            "default",
+            warnings=(
+                (
+                    f"the engine override {override!r} was ignored: no engine option "
+                    f"serves {kind} models"
+                ),
+            ),
+        )
     return select_engine_option(
         model_kind=kind,
         options=options.engine_options,

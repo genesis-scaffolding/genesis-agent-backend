@@ -219,10 +219,11 @@ def _render_override_form(
         # --- Engine ---
         # The engine option that serves this model. The choice is
         # honoured even when it does not match the host's accelerator.
-        # Only the options that serve this model's kind are offered: the
-        # cascade rejects an override that names one that does not.
+        # Only the options the generator may choose for this kind are
+        # offered: on the legacy path the managed binaries are out of
+        # the cascade, and an override naming one would be ignored.
         kind = cfg.model_kind.value
-        engine_options = [option for option in svc.engine_options() if kind in option.model_kinds]
+        engine_options = svc.engine_options_for_kind(kind)
         engine_keys = [option.key for option in engine_options if option.key]
         engine_labels = ["(use cascade)", *engine_keys]
         current_engine = current_overrides.get("engine")
