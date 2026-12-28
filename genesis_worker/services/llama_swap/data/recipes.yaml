@@ -529,39 +529,6 @@ recipes:
       ctx_min: 40960
 
   # ---------------------------------------------------------------------
-  # Qwen4 35B A3B (GGUF / llama.cpp) — the MoE-offload tuning. The model
-  # is ~35 GB and does not fit a 16 GB card, so the routed experts stay in
-  # host RAM (--cpu-moe) with a GPU cache for the hot ones (--moe-cache-mib)
-  # and a CPU share of the misses (--moe-cache-cpu-share). The per-layer
-  # token embedding is read on demand (--lazy-mode on) and pinned to the CPU
-  # (-ot per_layer_token_embd=CPU) so it never competes with the experts for
-  # VRAM. --load-mode mmap keeps the model file page-cacheable. The batch is
-  # raised to 2048 so prefill does not trickle. These are the flags the
-  # engine does not expose as knobs yet, so they ride extra_flags verbatim.
-  # Sampling is the model's recommended set (temp 1.0, top_p 0.95, top_k 20,
-  # min_p 0.0). match "qwen4" is specific enough to avoid the radiance "qwen"
-  # recipe (which is engine-gated to radiance anyway).
-  # ---------------------------------------------------------------------
-  qwen4-35b:
-    match: "qwen4"
-    engine: llama-server
-    knobs:
-      sampling:
-        temp: 1.0
-        top_p: 0.95
-        top_k: 20
-        min_p: 0.0
-      extra_flags:
-        - "--load-mode mmap"
-        - "--lazy-mode on"
-        - "-ot per_layer_token_embd=CPU"
-        - "--cpu-moe"
-        - "--moe-cache-mib 7168"
-        - "--moe-cache-cpu-share 0.35"
-        - "-b 2048"
-        - "-ub 2048"
-
-  # ---------------------------------------------------------------------
   # Qwen radiance family — qwen 3.8 27B and qwen 4 35B (and any future
   # qwen radiance model, e.g. qwen 4 27B). The .rad carries the weights,
   # tokeniser, chat template and drafter. reasoning_effort records the
