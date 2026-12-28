@@ -18,6 +18,7 @@ from typing import Any, ClassVar
 
 from ....contracts import ComputeDevice, ServiceInstall
 from ....utils.installables import DockerImageRecord, InstallableRecord
+from ....utils.shards import ShardFile
 from .knobs import EngineKnobSpec
 
 
@@ -109,6 +110,11 @@ class DetectedFileSet:
     ``LFM2.5-VL-3B-UD-Q8_K_XL.gguf``), distinct from ``main``
     which is the resolved blob path. Use ``filename`` for entry
     naming and engine detection; use ``main`` for the engine cmd.
+
+    A split GGUF is one model with N files. ``family`` names the
+    variant, ``shards`` holds every file of it (the first one is the
+    file the engine loads), and ``mmproj_name`` / ``draft_name`` carry
+    the catalog names the container mounts them under.
     """
 
     main: Path | None
@@ -118,6 +124,10 @@ class DetectedFileSet:
     is_mtp: bool
     weight_bytes: int
     model_kind: ModelKind = ModelKind.GGUF
+    family: str = ""
+    shards: tuple[ShardFile, ...] = ()
+    mmproj_name: str = ""
+    draft_name: str = ""
 
 
 @dataclass(frozen=True)

@@ -28,6 +28,7 @@ import yaml
 from pydantic import ValidationError
 
 from ...contracts import Catalog, ComputeDevice, Hardware, ModelEntry
+from ...utils.shards import ShardCandidate, group_shards
 from .engines import engine_module, engine_module_for_kind
 from .engines.base import (
     AgentModelInfo,
@@ -192,6 +193,23 @@ class EvaluationReport:
 
 
 @dataclass(frozen=True)
+class SkippedFamily:
+    """A family that could not be served, and why."""
+
+    stem: str
+    message: str
+
+
+@dataclass(frozen=True)
+class FamilyDetection:
+    """The families an entry's weight files group into."""
+
+    file_sets: tuple[DetectedFileSet, ...]
+    skipped: tuple[SkippedFamily, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class ModelMatch:
     """One catalog entry * one matched recipe * one weight piece - what the walker yields."""
 
@@ -236,12 +254,13 @@ def short_source_label(source: str) -> str:
     return cleaned[:3] or "x"
 
 
-def detect_file_sets(entry: ModelEntry) -> list[DetectedFileSet]:
-    """Return one DetectedFileSet per main weight piece in the entry.
+def detect_families(entry: ModelEntry) -> FamilyDetection:
+    """Group the entry's weight files into the families the engine serves.
 
-    Each set shares the same mmproj/draft/is_mtp and has its own
-    main path and piece-bytes. An entry with N weight files yields N
-    file sets.
+    A split GGUF is one model with N files: the family is the unit the
+    engine loads, not the file. An incomplete family (a shard missing
+    from the vault) is skipped with a named error rather than served
+    broken.
     """
     mains = [p for p in entry.pieces if p.role == "main"]
     mmprojs = [p for p in entry.pieces if p.role == "mmproj"]
@@ -251,26 +270,98 @@ def detect_file_sets(entry: ModelEntry) -> list[DetectedFileSet]:
         or "mtp" in entry.name.lower()
         or any("mtp" in p.filename.lower() for p in mains)
     )
-    base = DetectedFileSet(
-        main=None,
-        filename="",
-        mmproj=mmprojs[0].path if mmprojs else None,
-        draft=drafts[0].path if drafts else None,
-        is_mtp=has_mtp,
-        weight_bytes=0,
+    grouping = group_shards(
+        ShardCandidate(path=piece.path, name=piece.filename, bytes=piece.bytes) for piece in mains
     )
-    return [
-        DetectedFileSet(
-            main=p.path,
-            filename=p.filename,
-            mmproj=base.mmproj,
-            draft=base.draft,
-            is_mtp=base.is_mtp,
-            weight_bytes=p.bytes,
-            model_kind=model_kind_for_file(Path(p.filename)),
+    catalog_names = {piece.path: piece.filename for piece in mains}
+    file_sets: list[DetectedFileSet] = []
+    skipped: list[SkippedFamily] = []
+    for family in grouping.families:
+        if family.error is not None:
+            skipped.append(SkippedFamily(stem=family.stem, message=family.error))
+            continue
+        first = family.shards[0]
+        file_sets.append(
+            DetectedFileSet(
+                main=first.path,
+                filename=catalog_names.get(first.path, first.name),
+                mmproj=mmprojs[0].path if mmprojs else None,
+                draft=drafts[0].path if drafts else None,
+                is_mtp=has_mtp,
+                weight_bytes=family.bytes,
+                model_kind=model_kind_for_file(Path(first.name)),
+                family=family.stem,
+                shards=family.shards,
+                mmproj_name=Path(mmprojs[0].filename).name if mmprojs else "",
+                draft_name=Path(drafts[0].filename).name if drafts else "",
+            )
         )
-        for p in mains
-    ]
+    return FamilyDetection(
+        file_sets=tuple(file_sets),
+        skipped=tuple(skipped),
+        warnings=grouping.warnings,
+    )
+
+
+def detect_file_sets(entry: ModelEntry) -> list[DetectedFileSet]:
+    """The file sets of the entry's servable families.
+
+    One set per family: a split GGUF is one model, not one file per
+    shard.
+    """
+    return list(detect_families(entry).file_sets)
+
+
+def _strip_weight_extension(name: str) -> str:
+    """The name without its weight extension, so it cannot become a YAML-key suffix."""
+    for extension in (".gguf", ".rad"):
+        if name.lower().endswith(extension):
+            return name[: -len(extension)]
+    return name
+
+
+def _sanitize_id(name: str) -> str:
+    """The slug an entry id is built from."""
+    return re.sub(r"[^a-z0-9]+", "-", name.split("/", 1)[-1].lower()).strip("-")
+
+
+def _display_stem(files: DetectedFileSet) -> str:
+    """The name an entry is shown under: the family's stem.
+
+    A split model is named after its variant, not after one of its
+    shards.
+    """
+    return files.family or _strip_weight_extension(files.filename)
+
+
+def _legacy_entry_id(shard_name: str, recipe: Recipe, multi_match: bool) -> str:
+    """The entry id a shard carried before the families replaced the shards.
+
+    A sharded model used to be one entry per shard, so an override
+    written against a per-shard id has to keep reaching the family.
+    """
+    base = _sanitize_id(_strip_weight_extension(shard_name))
+    if multi_match:
+        suffix = recipe.name.split(".")[-1].split("-")[-1]
+        base = f"{base}-{suffix}"
+    return base
+
+
+def _family_overrides(
+    overrides: Mapping[str, dict[str, Any]],
+    files: DetectedFileSet,
+    recipe: Recipe,
+    multi_match: bool,
+) -> dict[str, Any] | None:
+    """The override that applies to the family.
+
+    The family id first; then the legacy per-shard ids of the family.
+    """
+    for shard in files.shards:
+        legacy = overrides.get(_legacy_entry_id(shard.name, recipe, multi_match))
+        if legacy is not None:
+            return legacy
+    return None
 
 
 def make_entry_id(
@@ -338,12 +429,16 @@ def walk_models(
     *,
     overrides: dict[str, dict[str, Any]] | None = None,
     options: BuildOptions,
+    skips: list[ModelEvaluationError] | None = None,
 ) -> Iterator[ModelMatch]:
     """Walk catalog with same filter as config.yaml. Yields per-model-match.
 
     This is the single source of truth for "which entries make it into
     config.yaml". Both :func:`build_config` (yaml writer) and
     :func:`evaluate_all` (config editor UI) iterate from this.
+
+    ``skips`` collects the families the walk could not serve (a shard
+    missing from the vault), so the caller can report them.
     """
     ovr = overrides or {}
     all_ids: set[str] = set()
@@ -353,25 +448,34 @@ def walk_models(
             if not _is_llm_candidate(entry, source_key):
                 continue
 
-            for file_set in detect_file_sets(entry):
+            detection = detect_families(entry)
+            if skips is not None:
+                skips.extend(
+                    ModelEvaluationError(
+                        entry_id=_sanitize_id(skipped.stem),
+                        name=skipped.stem,
+                        message=skipped.message,
+                    )
+                    for skipped in detection.skipped
+                )
+
+            for file_set in detection.file_sets:
                 resolved = recipes.resolve(entry.name, model_kind=file_set.model_kind)
                 if not resolved.matched:
                     continue
                 multi = len(resolved.matched) > 1
                 for recipe in resolved.matched:
-                    piece_name = file_set.filename
-                    # Strip weight extensions so they don't become YAML-key suffixes.
-                    for extension in (".gguf", ".rad"):
-                        if piece_name.lower().endswith(extension):
-                            piece_name = piece_name[: -len(extension)]
-                            break
+                    stem = file_set.family or _strip_weight_extension(file_set.filename)
                     entry_id = make_entry_id(
-                        piece_name,
+                        stem,
                         recipe,
                         multi_match=multi,
                         all_ids=all_ids,
                         source=source_key,
                     )
+                    entry_overrides = ovr.get(entry_id)
+                    if entry_overrides is None:
+                        entry_overrides = _family_overrides(ovr, file_set, recipe, multi)
                     yield ModelMatch(
                         entry_id=entry_id,
                         entry=entry,
@@ -379,7 +483,7 @@ def walk_models(
                         recipe=recipe,
                         multi_match=multi,
                         files=file_set,
-                        entry_overrides=ovr.get(entry_id),
+                        entry_overrides=entry_overrides,
                     )
 
 
@@ -700,13 +804,15 @@ def evaluate_all_report(
     """Evaluate every catalog entry, isolating invalid per-model overrides."""
     configs: dict[str, EvaluatedConfig] = {}
     errors: list[ModelEvaluationError] = []
+    skipped: list[ModelEvaluationError] = []
     for match in walk_models(
         catalog,
         recipes,
         overrides=overrides,
         options=options,
+        skips=skipped,
     ):
-        display = make_display_name(match.files.filename, match.recipe, match.multi_match)
+        display = make_display_name(_display_stem(match.files), match.recipe, match.multi_match)
         try:
             evaluated = evaluate_recipe(
                 match.recipe,
@@ -726,6 +832,8 @@ def evaluate_all_report(
             )
             continue
         configs[match.entry_id] = evaluated
+
+    errors.extend(skipped)
     return EvaluationReport(configs=configs, errors=tuple(errors))
 
 
@@ -770,7 +878,7 @@ def build_entry(
     Returns ``(entry_id, data)`` where ``data`` is the dict that
     :func:`emit_payload` serializes.
     """
-    piece_name = file_set.filename
+    piece_name = _display_stem(file_set)
     display = make_display_name(piece_name, recipe, multi_match)
     evaluated = evaluate_recipe(
         recipe,
@@ -1038,11 +1146,14 @@ __all__ = [
     "EngineSelection",
     "EvaluatedConfig",
     "EvaluationReport",
+    "FamilyDetection",
     "FieldSource",
     "ModelEvaluationError",
     "ModelMatch",
+    "SkippedFamily",
     "build_config",
     "build_entry",
+    "detect_families",
     "detect_file_sets",
     "evaluate_all",
     "evaluate_all_report",
