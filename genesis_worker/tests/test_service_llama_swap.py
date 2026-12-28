@@ -639,6 +639,55 @@ def test_is_ready_to_serve_true_with_legacy_path_exists(tmp_path: Path) -> None:
     assert svc.is_ready_to_serve() is True
 
 
+def test_the_readiness_is_asked_per_kind(tmp_path: Path) -> None:
+    """A kind no engine serves is not ready; the kind that is, is."""
+    svc = LlamaSwapService(service_ctx(tmp_path, options={"llama_server_variant": "cuda"}))
+    _install_variant(svc, "llama-server-cuda")
+
+    assert svc.is_ready_to_serve(["gguf"]) is True
+
+    _disable_radiance(svc)
+
+    assert svc.is_ready_to_serve(["rad"]) is False
+
+
+def test_the_readiness_covers_the_kinds_the_node_is_configured_for(tmp_path: Path) -> None:
+    """A kind the operator chose an engine for is part of the answer."""
+    svc = LlamaSwapService(
+        service_ctx(
+            tmp_path,
+            options={
+                "llama_server_variant": "cuda",
+                "service_engine_keys": {"rad": "radiance"},
+            },
+        )
+    )
+    _install_variant(svc, "llama-server-cuda")
+
+    assert svc.is_ready_to_serve() is True
+
+    _disable_radiance(svc)
+
+    assert svc.is_ready_to_serve() is False
+
+
+def _disable_radiance(svc: LlamaSwapService) -> None:
+    """Turn the radiance engine off: no engine serves the rad kind any more."""
+    svc.set_installable_records(
+        [
+            DockerImageRecord(
+                name="radiance",
+                label="Radiance engine (container)",
+                enabled=False,
+                engine="radiance",
+                variant="radiance",
+                backend="rocm",
+                image="stilldeadcode/radiance",
+            )
+        ]
+    )
+
+
 def test_set_llama_server_variant_persists_in_service_options(tmp_path: Path) -> None:
     """Setting via the API updates the read-back property."""
     svc = LlamaSwapService(service_ctx(tmp_path, options={"llama_server_variant": None}))

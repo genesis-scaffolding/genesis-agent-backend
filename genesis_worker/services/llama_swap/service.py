@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -682,25 +682,49 @@ class LlamaSwapService(InferenceService):
                     "set it via the Binaries page"
                 )
 
-    def is_ready_to_serve(self) -> bool:
-        """True iff the engine the config will use is available.
+    def is_ready_to_serve(self, kinds: Iterable[str] | None = None) -> bool:
+        """True iff the engines that serve these model kinds are ready.
 
-        Checked: the configured variant's artefact is installed (a host
-        binary on disk, an image pulled), or the legacy
-        ``default_binary_rel`` resolves to an existing file.
+        A kind is ready when the engine the cascade picks for it is
+        installed — a host binary on disk, an image pulled: a config
+        whose cmd names a missing artefact fails at model start. The
+        legacy path (the operator's own hand-built binary) is the
+        fallback for the kinds the legacy engine serves.
+
+        ``kinds`` names the kinds to answer for. It defaults to the
+        kinds this node is configured to serve: the legacy engine's
+        kinds and the kinds the operator chose an engine for. A kind
+        nobody configured an engine for is not asked about — the
+        per-model report says which models it drops.
+
         The Status and Config editor gates the "Regenerate config"
         button on this so the user can't write a config whose cmd
         references a missing binary.
         """
-        try:
-            artefact = self._default_llama_server_artefact()
-        except RuntimeError:
-            # The configured variant is not installed: not ready, but not
-            # a crash either — the Status page says so.
-            return False
-        if artefact is not None:
-            return True
-        return self._legacy_binary_exists()
+        wanted = tuple(kinds) if kinds is not None else self._configured_kinds()
+        return all(self._kind_is_ready(kind) for kind in wanted)
+
+    def _configured_kinds(self) -> tuple[str, ...]:
+        """The model kinds this node is configured to serve."""
+        kinds = set(self._options.service_engine_keys)
+        kinds.update(self._legacy_engine_kinds())
+        return tuple(sorted(kinds))
+
+    def _kind_is_ready(self, kind: str) -> bool:
+        """Whether the engine that serves this model kind is installed."""
+        selection = select_engine_option(
+            model_kind=kind,
+            options=self._generation_engine_options(),
+            device=self.effective_default_device,
+            override_key=None,
+            recipe_type=None,
+            service_keys=self._service_engine_keys(),
+        )
+        if selection.option is not None:
+            return selection.option.identity is not None
+        if kind in self._legacy_engine_kinds():
+            return self._legacy_binary_exists()
+        return False
 
     def _legacy_binary_exists(self) -> bool:
         legacy = self._options.default_binary_rel
