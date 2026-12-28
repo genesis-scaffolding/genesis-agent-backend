@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 import yaml
 
 from genesis_worker.contracts.catalog import Catalog, ModelEntry, ModelPiece
@@ -485,4 +486,19 @@ def test_write_config_prunes_the_link_directories_of_models_that_are_gone(
     write_config(out, entries, root="/tmp", generated_at="x", model_dir=tmp_path / "models")
 
     assert not stale.exists()
+    assert (tmp_path / "models" / ENTRY_ID).is_dir()
+
+
+def test_write_config_leaves_a_directory_that_is_not_a_link_directory(tmp_path: Path) -> None:
+    """A directory with real files in it is the operator's own."""
+    out = tmp_path / "config.yaml"
+    entries = _sharded_entries(tmp_path)
+    mine = tmp_path / "models" / "mine"
+    mine.mkdir(parents=True)
+    (mine / "model.gguf").write_text("weights")
+
+    with pytest.warns(UserWarning):
+        write_config(out, entries, root="/tmp", generated_at="x", model_dir=tmp_path / "models")
+
+    assert (mine / "model.gguf").is_file()
     assert (tmp_path / "models" / ENTRY_ID).is_dir()

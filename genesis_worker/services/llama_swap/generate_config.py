@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import re
 import shutil
+import warnings
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -1324,8 +1325,9 @@ def _write_links(entries: list[tuple[str, dict]]) -> bool:
 def _prune_model_dirs(model_dir: Path | None, entries: list[tuple[str, dict]]) -> bool:
     """Remove the link directories of families that are no longer served.
 
-    The links are symlinks, so nothing is duplicated on disk; a stale
-    directory would only outlive the model it was made for.
+    Only the directories this generator made are pruned: a link
+    directory holds nothing but symlinks. A directory with real files
+    in it is the operator's own — it is left alone, with a warning.
     """
     if model_dir is None or not model_dir.is_dir():
         return False
@@ -1338,9 +1340,24 @@ def _prune_model_dirs(model_dir: Path | None, entries: list[tuple[str, dict]]) -
     for child in sorted(model_dir.iterdir()):
         if child.name in keep or child.is_symlink() or not child.is_dir():
             continue
+        if not _is_link_dir(child):
+            warnings.warn(
+                f"the directory {child} is not a link directory; it was left alone",
+                stacklevel=2,
+            )
+            continue
         shutil.rmtree(child)
         changed = True
     return changed
+
+
+def _is_link_dir(path: Path) -> bool:
+    """Whether a directory holds nothing but links: one this generator made."""
+    try:
+        children = list(path.iterdir())
+    except OSError:
+        return False
+    return all(child.is_symlink() for child in children)
 
 
 def read_generated_at(path: Path) -> str | None:
