@@ -28,7 +28,7 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 
-from ...contracts import Catalog, ComputeDevice, Hardware, ModelEntry
+from ...contracts import Catalog, ComputeDevice, Hardware, ModelEntry, ModelPiece
 from ...utils.shards import ShardCandidate, group_shards
 from .engines import engine_module, engine_module_for_kind
 from .engines.base import (
@@ -273,19 +273,20 @@ def detect_families(entry: ModelEntry) -> FamilyDetection:
     engine loads, not the file. An incomplete family (a shard missing
     from the vault) is skipped with a named error rather than served
     broken.
+
+    The projector and the draft belong to a family, not to a shard: a
+    projector in the family's own directory serves it, otherwise the
+    repo-root projector serves every family; a draft serves the family
+    whose quantisation it names.
     """
     mains = [p for p in entry.pieces if p.role == "main"]
     mmprojs = [p for p in entry.pieces if p.role == "mmproj"]
     drafts = [p for p in entry.pieces if p.role == "mtp"]
-    has_mtp = (
-        bool(drafts)
-        or "mtp" in entry.name.lower()
-        or any("mtp" in p.filename.lower() for p in mains)
-    )
     grouping = group_shards(
         ShardCandidate(path=piece.path, name=piece.filename, bytes=piece.bytes) for piece in mains
     )
     catalog_names = {piece.path: piece.filename for piece in mains}
+    drafts_by_family = _drafts_by_family([family.stem for family in grouping.families], drafts)
     file_sets: list[DetectedFileSet] = []
     skipped: list[SkippedFamily] = []
     for family in grouping.families:
@@ -293,19 +294,26 @@ def detect_families(entry: ModelEntry) -> FamilyDetection:
             skipped.append(SkippedFamily(stem=family.stem, message=family.error))
             continue
         first = family.shards[0]
+        filename = catalog_names.get(first.path, first.name)
+        projector = _projector_for(mmprojs, _directory_of(filename))
+        draft = drafts_by_family.get(family.stem)
         file_sets.append(
             DetectedFileSet(
                 main=first.path,
-                filename=catalog_names.get(first.path, first.name),
-                mmproj=mmprojs[0].path if mmprojs else None,
-                draft=drafts[0].path if drafts else None,
-                is_mtp=has_mtp,
+                filename=filename,
+                mmproj=projector.path if projector else None,
+                draft=draft.path if draft else None,
+                is_mtp=(
+                    draft is not None
+                    or "mtp" in entry.name.lower()
+                    or any("mtp" in shard.name.lower() for shard in family.shards)
+                ),
                 weight_bytes=family.bytes,
                 model_kind=model_kind_for_file(Path(first.name)),
                 family=family.stem,
                 shards=family.shards,
-                mmproj_name=Path(mmprojs[0].filename).name if mmprojs else "",
-                draft_name=Path(drafts[0].filename).name if drafts else "",
+                mmproj_name=Path(projector.filename).name if projector else "",
+                draft_name=Path(draft.filename).name if draft else "",
             )
         )
     return FamilyDetection(
@@ -313,6 +321,87 @@ def detect_families(entry: ModelEntry) -> FamilyDetection:
         skipped=tuple(skipped),
         warnings=grouping.warnings,
     )
+
+
+def _directory_of(filename: str) -> str:
+    """The directory part of a catalog filename."""
+    head, separator, _tail = filename.rpartition("/")
+    return head if separator else ""
+
+
+def _projector_for(mmprojs: list[ModelPiece], family_dir: str) -> ModelPiece | None:
+    """The projector that serves a family.
+
+    A projector in the family's own directory belongs to it; otherwise
+    the repo-root projector serves every family. Several projectors at
+    the root: the first by name.
+    """
+    in_family = [piece for piece in mmprojs if _directory_of(piece.filename) == family_dir]
+    if in_family:
+        return min(in_family, key=lambda piece: piece.filename)
+    at_root = [piece for piece in mmprojs if _directory_of(piece.filename) == ""]
+    if at_root:
+        return min(at_root, key=lambda piece: piece.filename)
+    return None
+
+
+def _draft_stem(filename: str) -> str:
+    """The draft's stem: the name without its mtp marker."""
+    stem = Path(filename).stem
+    if stem.lower().startswith("mtp-"):
+        stem = stem[len("mtp-") :]
+    if stem.lower().endswith("-mtp"):
+        stem = stem[: -len("-mtp")]
+    return stem
+
+
+def _quant_token(stem: str) -> str:
+    """The quantisation token of a name: its last dash-separated part."""
+    return stem.rsplit("-", 1)[-1]
+
+
+def _draft_matches(family_stem: str, draft: ModelPiece) -> bool:
+    """Whether the draft belongs to the family."""
+    stem = _draft_stem(draft.filename)
+    if stem == family_stem:
+        return True
+    draft_token = _quant_token(stem)
+    if draft_token and draft_token in family_stem:
+        return True
+    family_token = _quant_token(family_stem)
+    return bool(family_token) and family_token in stem
+
+
+def _drafts_by_family(
+    stems: list[str],
+    drafts: list[ModelPiece],
+) -> dict[str, ModelPiece | None]:
+    """The draft that serves each family.
+
+    A draft serves the family whose stem it names, or whose
+    quantisation it names. A repo with one family and one draft: the
+    draft serves it. Anything less certain attaches no draft: the
+    wrong draft is worse than none.
+    """
+    if not drafts:
+        return {}
+    fitting = {draft: [stem for stem in stems if _draft_matches(stem, draft)] for draft in drafts}
+    ambiguous = {draft for draft, matched in fitting.items() if len(matched) > 1}
+    chosen: dict[str, ModelPiece | None] = {}
+    unmatched: list[str] = []
+    for stem in stems:
+        matches = [
+            draft for draft in drafts if draft not in ambiguous and _draft_matches(stem, draft)
+        ]
+        if len(matches) == 1:
+            chosen[stem] = matches[0]
+            continue
+        chosen[stem] = None
+        if not matches:
+            unmatched.append(stem)
+    if unmatched and len(stems) == 1 and len(drafts) == 1:
+        chosen[unmatched[0]] = drafts[0]
+    return chosen
 
 
 def detect_file_sets(entry: ModelEntry) -> list[DetectedFileSet]:

@@ -35,6 +35,7 @@ from genesis_worker.services.llama_swap.generate_config import (
     FieldSource,
     build_config,
     detect_file_sets,
+    emit_payload,
     evaluate_all,
     evaluate_all_report,
     evaluate_recipe,
@@ -1580,3 +1581,352 @@ def test_llama_server_entry_is_unchanged_by_the_engine_branch(tmp_path: Path) ->
     assert "--tp" not in evaluated.cmd
     assert "--kv-cache-dtype" not in evaluated.cmd
     assert "docker run" not in evaluated.cmd
+
+
+# ---------------------------------------------------------------------------
+# A split family: one entry per variant
+# ---------------------------------------------------------------------------
+
+SHARD_1 = "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+SHARD_2 = "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"
+
+
+def _sharded_entry(
+    *filenames: str,
+    name: str = "unsloth/Qwen4-35B-A3B-GGUF",
+    extra_pieces: list[ModelPiece] | None = None,
+) -> ModelEntry:
+    pieces = [
+        ModelPiece(
+            role="main",
+            filename=filename,
+            path=Path(f"/tmp/vault/{name}/{Path(filename).name}"),
+            bytes=1_000_000_000,
+        )
+        for filename in filenames
+    ]
+    pieces.extend(extra_pieces or [])
+    return ModelEntry(
+        name=name,
+        source="huggingface",
+        pieces=pieces,
+        total_bytes=1_000_000_000 * len(pieces),
+        directory=f"/tmp/vault/{name}",
+        notes=[],
+        extra={},
+    )
+
+
+def _sharded_catalog(entry: ModelEntry | None = None) -> Catalog:
+    return Catalog(
+        root="/tmp/vault",
+        generated_at="2026-01-01T00:00:00+00:00",
+        content_hash="x",
+        entries=[entry if entry is not None else _sharded_entry(SHARD_1, SHARD_2)],
+    )
+
+
+def _sharded_options(tmp_path: Path) -> BuildOptions:
+    return BuildOptions(repo_root=tmp_path, engine_options=(_engine_option("/opt/llama-server"),))
+
+
+def test_a_sharded_entry_is_one_file_set() -> None:
+    file_sets = detect_file_sets(_sharded_entry(SHARD_1, SHARD_2))
+
+    assert len(file_sets) == 1
+    assert len(file_sets[0].shards) == 2
+    assert file_sets[0].family == "Qwen4-35B-A3B-UD-Q4_K_M"
+
+
+def test_the_entry_id_of_a_sharded_family_is_the_stem(tmp_path: Path) -> None:
+    matches = list(
+        walk_models(
+            _sharded_catalog(),
+            Recipes(default=_recipe(), matchable=[]),
+            options=_sharded_options(tmp_path),
+        )
+    )
+
+    assert [match.entry_id for match in matches] == ["qwen4-35b-a3b-ud-q4-k-m"]
+
+
+def test_the_display_name_of_a_sharded_family_is_the_variant(tmp_path: Path) -> None:
+    configs = evaluate_all(
+        _sharded_catalog(),
+        Recipes(default=_recipe(), matchable=[]),
+        options=_sharded_options(tmp_path),
+    )
+
+    assert configs["qwen4-35b-a3b-ud-q4-k-m"].name == "Qwen4-35B-A3B-UD-Q4_K_M"
+
+
+def test_an_override_on_the_legacy_per_shard_id_reaches_the_family(tmp_path: Path) -> None:
+    overrides = {"qwen4-35b-a3b-ud-q4-k-m-00001-of-00002": {"ctx_size": 4096}}
+
+    configs = evaluate_all(
+        _sharded_catalog(),
+        Recipes(default=_recipe(), matchable=[]),
+        overrides,
+        options=_sharded_options(tmp_path),
+    )
+
+    assert configs["qwen4-35b-a3b-ud-q4-k-m"].knobs["ctx_size"] == 4096
+
+
+def test_an_override_on_the_family_id_reaches_the_family(tmp_path: Path) -> None:
+    overrides = {"qwen4-35b-a3b-ud-q4-k-m": {"ctx_size": 4096}}
+
+    configs = evaluate_all(
+        _sharded_catalog(),
+        Recipes(default=_recipe(), matchable=[]),
+        overrides,
+        options=_sharded_options(tmp_path),
+    )
+
+    assert configs["qwen4-35b-a3b-ud-q4-k-m"].knobs["ctx_size"] == 4096
+
+
+def test_the_recipe_that_matches_the_repo_serves_the_family(tmp_path: Path) -> None:
+    entry = _sharded_entry(
+        "Qwen3.8-27B-MXFP4-00001-of-00002.gguf",
+        "Qwen3.8-27B-MXFP4-00002-of-00002.gguf",
+        name="org/Qwen3.8-27B-MXFP4",
+    )
+
+    matches = list(
+        walk_models(
+            _sharded_catalog(entry),
+            Recipes.load(BUNDLED_RECIPES_PATH),
+            options=BuildOptions(repo_root=tmp_path),
+        )
+    )
+
+    assert matches
+    assert all(match.recipe.name.startswith("qwen-3.8-27b-") for match in matches)
+
+
+# ---------------------------------------------------------------------------
+# The golden: a single-file model renders exactly as it did
+# ---------------------------------------------------------------------------
+
+GOLDEN_BLOB = "6f9a1c2e3d4b5a6c7d8e9f0a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f"
+
+GOLDEN_CONFIG = f"""healthCheckTimeout: 60
+logLevel: info
+generated_at: '2026-01-01T00:00:00+00:00'
+root: /vault
+models:
+  single-model-gguf-q4-k-m:
+    name: Single-Model-GGUF-Q4_K_M
+    cmd: |
+      /opt/llama-server/llama-server \\
+        --model /vault/org/Single-Model-GGUF/blobs/{GOLDEN_BLOB} \\
+        --fit-ctx 131072 --parallel 1 \\
+        --kv-unified \\
+        --jinja \\
+        -fa on \\
+        --ctx-checkpoints 4 \\
+        --cache-ram 16384 \\
+        --port ${{PORT}} \\
+        --host 127.0.0.1 \\
+        --temp 0.7 --top-p 0.95
+    proxy: http://127.0.0.1:${{PORT}}
+    ttl: 0
+    resolved_from: default
+    env:
+    - CUDA_VISIBLE_DEVICES=0
+"""
+
+
+def _golden_catalog() -> Catalog:
+    return Catalog(
+        root="/vault",
+        generated_at="2026-01-01T00:00:00+00:00",
+        content_hash="x",
+        entries=[
+            ModelEntry(
+                name="org/Single-Model-GGUF",
+                source="huggingface",
+                pieces=[
+                    ModelPiece(
+                        role="main",
+                        filename="Single-Model-GGUF-Q4_K_M.gguf",
+                        path=Path(f"/vault/org/Single-Model-GGUF/blobs/{GOLDEN_BLOB}"),
+                        bytes=1_000_000_000,
+                    )
+                ],
+                total_bytes=1_000_000_000,
+                directory="/vault/org/Single-Model-GGUF",
+                notes=[],
+                extra={},
+            )
+        ],
+    )
+
+
+def _golden_recipes() -> Recipes:
+    return Recipes(
+        default=Recipe(
+            name="default",
+            engine="llama-server",
+            knobs={
+                "sampling": {"temp": 0.7, "top_p": 0.95},
+                "ctx_min": 131072,
+                "parallel": 1,
+            },
+            reasoning_effort=["none", "low", "high"],
+        ),
+        matchable=[],
+    )
+
+
+def _golden_options() -> BuildOptions:
+    return BuildOptions(
+        repo_root=Path("/repo"),
+        engine_options=(_engine_option("/opt/llama-server/llama-server"),),
+        device=GpuDevice(vendor="nvidia", index=0, label="RTX 2060"),
+    )
+
+
+def test_the_config_of_a_single_file_model_is_byte_identical() -> None:
+    """The 99% case did not move: the generated config is the same bytes."""
+    entries = build_config(
+        _golden_catalog(),
+        _golden_recipes(),
+        options=_golden_options(),
+    )
+    payload = emit_payload(
+        entries,
+        root="/vault",
+        generated_at="2026-01-01T00:00:00+00:00",
+    )
+
+    text = yaml.safe_dump(payload, sort_keys=False, default_flow_style=False, width=10000)
+
+    assert text == GOLDEN_CONFIG
+
+
+# ---------------------------------------------------------------------------
+# The projector and the draft belong to a family
+# ---------------------------------------------------------------------------
+
+
+def _mmproj(filename: str) -> ModelPiece:
+    return ModelPiece(
+        role="mmproj",
+        filename=filename,
+        path=Path(f"/tmp/vault/{Path(filename).name}"),
+        bytes=1,
+    )
+
+
+def _mtp(filename: str) -> ModelPiece:
+    return ModelPiece(
+        role="mtp",
+        filename=filename,
+        path=Path(f"/tmp/vault/{Path(filename).name}"),
+        bytes=1,
+    )
+
+
+def test_a_projector_in_the_family_directory_serves_that_family() -> None:
+    entry = _sharded_entry(
+        SHARD_1,
+        SHARD_2,
+        extra_pieces=[_mmproj("UD-Q4_K_M/mmproj-Q4_K_M.gguf")],
+    )
+
+    files = detect_file_sets(entry)[0]
+
+    assert files.mmproj is not None
+    assert files.mmproj_name == "mmproj-Q4_K_M.gguf"
+
+
+def test_the_repo_root_projector_serves_every_family() -> None:
+    entry = _sharded_entry(
+        SHARD_1,
+        SHARD_2,
+        "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf",
+        "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf",
+        extra_pieces=[_mmproj("mmproj-BF16.gguf")],
+    )
+
+    file_sets = detect_file_sets(entry)
+
+    assert len(file_sets) == 2
+    assert all(files.mmproj is not None for files in file_sets)
+    assert all(files.mmproj_name == "mmproj-BF16.gguf" for files in file_sets)
+
+
+def test_the_first_projector_by_name_serves_the_families() -> None:
+    entry = _sharded_entry(
+        SHARD_1,
+        SHARD_2,
+        extra_pieces=[_mmproj("mmproj-F32.gguf"), _mmproj("mmproj-BF16.gguf")],
+    )
+
+    files = detect_file_sets(entry)[0]
+
+    assert files.mmproj_name == "mmproj-BF16.gguf"
+
+
+def test_the_draft_serves_the_family_whose_quantisation_it_names() -> None:
+    entry = _sharded_entry(
+        SHARD_1,
+        SHARD_2,
+        "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf",
+        "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf",
+        extra_pieces=[_mtp("MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf")],
+    )
+
+    file_sets = {files.family: files for files in detect_file_sets(entry)}
+
+    assert file_sets["Qwen4-35B-A3B-UD-Q4_K_M"].draft is not None
+    assert file_sets["Qwen4-35B-A3B-UD-Q5_K_M"].draft is None
+
+
+def test_no_draft_is_attached_when_the_match_is_not_unambiguous() -> None:
+    entry = _sharded_entry(
+        SHARD_1,
+        SHARD_2,
+        "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf",
+        "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf",
+        extra_pieces=[_mtp("MTP/mtp-Something-Else-Q8_0.gguf"), _mtp("MTP/mtp-Other-Q6_K.gguf")],
+    )
+
+    file_sets = detect_file_sets(entry)
+
+    assert len(file_sets) == 2
+    assert all(files.draft is None for files in file_sets)
+
+
+def test_a_single_family_takes_the_single_draft() -> None:
+    entry = _sharded_entry(
+        SHARD_1,
+        SHARD_2,
+        extra_pieces=[_mtp("MTP/mtp-Something-Else.gguf")],
+    )
+
+    files = detect_file_sets(entry)[0]
+
+    assert files.draft is not None
+    assert files.draft_name == "mtp-Something-Else.gguf"
+
+
+def test_a_family_without_a_draft_emits_no_draft_flags(tmp_path: Path) -> None:
+    entry = _sharded_entry(
+        SHARD_1,
+        SHARD_2,
+        "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf",
+        "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf",
+        extra_pieces=[_mtp("MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf")],
+    )
+
+    configs = evaluate_all(
+        _sharded_catalog(entry),
+        Recipes(default=_recipe(spec={"type": "draft-mtp", "n_max": 2}), matchable=[]),
+        options=_sharded_options(tmp_path),
+    )
+
+    assert "--spec-type draft-mtp" in configs["qwen4-35b-a3b-ud-q4-k-m"].cmd
+    assert "--spec-type" not in configs["qwen4-35b-a3b-ud-q5-k-m"].cmd

@@ -353,6 +353,12 @@ with st.container(border=True):
                 if cfg.model_kind == ModelKind.RAD:
                     st.markdown(f"- host model:      `{cfg.files.main}`")
                     st.markdown(f"- container model: `{container_model_path(cfg.files.filename)}`")
+                elif len(cfg.files.shards) > 1:
+                    st.markdown(f"- family:  `{cfg.files.family}`")
+                    for shard in cfg.files.shards:
+                        st.markdown(
+                            f"- shard {shard.number}/{len(cfg.files.shards)}: `{shard.path}`"
+                        )
                 else:
                     st.markdown(f"- model:    `{cfg.files.main}`")
             if cfg.files.mmproj:

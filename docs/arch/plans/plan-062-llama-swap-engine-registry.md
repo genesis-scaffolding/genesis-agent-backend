@@ -41,7 +41,7 @@ Two things have changed: the engine's **deployment** is no longer always a binar
 
 So the deliverable is the **engine-option family**: a registry of engine modules, a record schema that can declare any engine type, and a pure cascade that picks the engine for each model. The original ask — run llama-server as the official Docker images — is satisfied as the first non-radiance member of that family.
 
-Out of scope: the llama-swap proxy stays a host binary; ROCm/MUSA/SYCL llama.cpp variants are not adopted; sharded GGUFs stay broken (pre-existing, §9 risk 8).
+Out of scope: the llama-swap proxy stays a host binary; ROCm/MUSA/SYCL llama.cpp variants are not adopted; sharded GGUFs stay broken (pre-existing, §11 risk 10 — closed by the shard-family follow-up on 2026-12-28).
 
 ---
 
@@ -846,7 +846,7 @@ Per the repo's ADR convention, these carry a recommendation; approving the ADR c
 | 7 | **A pinned image tag older than the flag set refuses to start** (`--cache-ram`, `--ctx-checkpoints`, …). | medium | The default tag is the floating one; the pinned tags offered are recent; the failure is loud and names the flag. |
 | 8 | **The published model port** — `-p ${PORT}:8080` would publish every model's port on every interface. | medium | Bound to `127.0.0.1`. The radiance renderer publishes on `0.0.0.0`; narrow that too in a follow-up. |
 | 9 | **The image is a moving target** — `server-cuda` is re-pushed on every upstream build. | medium | The picker offers the pinned `-bNNNN` builds; the installed tag is recorded in `<state_dir>/current`. |
-| 10 | **Sharded GGUFs are not served** — the catalog already emits one entry per shard. | low | Pre-existing on the binary path, not made worse. A follow-up: shard grouping in the catalog plus a directory mount. |
+| 10 | **Sharded GGUFs are not served** — the catalog already emits one entry per shard. | low | **Closed (2026-12-28).** The shard-family follow-up groups the weight files of one variant into a family: one entry per variant, every shard mounted side by side under its catalog name, and the binary deployment loads the family from a directory of links. See the amendment in ADR-060. |
 | 11 | **The registry's tag list is paginated** (100/page; the client reads one page). | low | The floating tags and the recent pinned builds are on page 1. Optional: follow the `Link` header. |
 | 12 | **The selection rules are new and could surprise.** "Affinity first" means an operator who installed only the CPU image gets a loud error on an NVIDIA box. | low | The error names the option and the Binaries page. Open point 2 puts the alternative on the table. |
 | 13 | **The upstream image's entrypoint and flags drift** with upstream releases. | low | The entrypoint is `/app/llama-server` and the flags are long-lived upstream flags; a drift shows as a container that exits at start, visible in the llama-swap log. |

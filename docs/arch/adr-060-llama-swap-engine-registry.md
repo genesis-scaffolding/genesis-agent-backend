@@ -428,8 +428,9 @@ an engine option and never enters the cascade.
 - The published model port must be bound to `127.0.0.1` in the container
   deployment. The radiance renderer publishes on `0.0.0.0`; that should be
   narrowed too.
-- Sharded GGUFs remain unserved. The catalog already emits one entry per
-  shard, so this is a pre-existing defect the rewrite carries, not creates.
+- Sharded GGUFs are now served, as one entry per variant. Before the
+  shard-family follow-up they were not: the catalog emitted one entry per
+  shard, and neither deployment could load a split model.
 - The registry's tag list is paginated at 100 per page and the current
   client reads one page.
 
@@ -495,3 +496,39 @@ the toolkit-side prerequisite.
   no longer a dropdown entry. It stays reachable through the option slice
   and the environment; when it is active the Status page says so, and the
   operator leaves it by choosing an option (or "auto").
+
+**The shard-family follow-up (a model is one entry per variant).**
+
+The registry rewrote the engine resolution but carried the catalog's
+one-entry-per-shard shape into the config: a split GGUF became N entries,
+each naming one shard, and neither deployment could load it. The container
+mounted one shard and pointed `-m` at it; the binary path pointed `--model`
+at a blob whose name is a sha256. llama.cpp finds a split model's siblings
+by name, beside the file it is given, so both paths failed at model load.
+
+The rule now: **a model is one entry per variant, not per file.** The
+weight files of one variant group into a *family*, keyed by the stem (the
+file name minus the `-NNNNN-of-NNNNN.gguf` suffix) and the declared shard
+count. The family is the unit the whole pipeline speaks in:
+
+- The generator emits one entry per family. The entry id and the display
+  name come from the stem, so a variant reads as its variant, not as one
+  of its shards.
+- The container mounts every shard of the family side by side under their
+  catalog names, and loads the first one.
+- The binary deployment has no mounts to lean on, so the generator
+  materialises a directory of links per family beside the config and points
+  `--model` at the first shard inside it. (`--shard` would be one flag
+  instead of a directory, but the host builds this node runs do not have
+  it.)
+- The projector and the draft belong to a family, not to a shard: a
+  projector in the family's own directory serves it, otherwise the
+  repo-root projector serves every family; a draft serves the family whose
+  quantisation it names, and no draft is attached when the match is not
+  unambiguous.
+- A per-model override keyed on the old per-shard id still reaches the
+  family; the id it was written under is a legacy key.
+
+Two consequences the operator sees: the entry ids of sharded models change
+(one id per model instead of one per shard), and the pi export lists the
+model once. The single-file models are unchanged, byte for byte.
