@@ -85,6 +85,19 @@ class SidecarFile:
 
 
 @dataclass(frozen=True)
+class ModelLink:
+    """A link the generator writes so the engine can load a family of files.
+
+    llama.cpp finds a split model's siblings by name, beside the file it
+    is given. The binary deployment has no mounts to lean on, so the
+    shards are linked side by side under their catalog names.
+    """
+
+    source: Path
+    link: Path
+
+
+@dataclass(frozen=True)
 class EngineCommand:
     """The llama-swap entry one engine renders."""
 
@@ -96,6 +109,7 @@ class EngineCommand:
     ttl: int = 0
     unload_timeout_s: int | None = None
     sidecars: tuple[SidecarFile, ...] = ()
+    links: tuple[ModelLink, ...] = ()
     warnings: tuple[str, ...] = ()
 
 
@@ -228,6 +242,7 @@ __all__ = [
     "EngineOption",
     "EngineRenderRequest",
     "ModelKind",
+    "ModelLink",
     "SidecarFile",
     "model_kind_for_file",
 ]

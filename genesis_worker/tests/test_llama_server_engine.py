@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,7 @@ from genesis_worker.services.llama_swap.engines.llama_server import (
     env_for,
     render_llama_server_cmd,
 )
+from genesis_worker.utils.shards import ShardFile
 
 
 def _files(**overrides: object) -> DetectedFileSet:
@@ -365,3 +367,130 @@ def test_the_container_deployment_needs_no_binary() -> None:
     computed = LlamaServerEngine().computed_knobs(request)
     assert "binary" not in computed
     assert LlamaServerEngine().render(request).cmd.startswith("docker run")
+
+
+# ---------------------------------------------------------------------------
+# A split family: the shards are one model
+# ---------------------------------------------------------------------------
+
+SHARD_1 = "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+SHARD_2 = "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"
+BLOB_1 = "/blobs/e726deb2"
+BLOB_2 = "/blobs/419b9385"
+
+
+def _shard(name: str, path: str, number: int) -> ShardFile:
+    return ShardFile(path=Path(path), name=name, number=number, bytes=1_000)
+
+
+def _sharded_files(**overrides: object) -> DetectedFileSet:
+    values: dict[str, object] = {
+        "main": Path(BLOB_1),
+        "filename": SHARD_1,
+        "mmproj": None,
+        "draft": None,
+        "is_mtp": False,
+        "weight_bytes": 2_000,
+        "model_kind": ModelKind.GGUF,
+        "family": "Qwen4-35B-A3B-UD-Q4_K_M",
+        "shards": (
+            _shard(SHARD_1, BLOB_1, 1),
+            _shard(SHARD_2, BLOB_2, 2),
+        ),
+    }
+    values.update(overrides)
+    return DetectedFileSet(**values)  # type: ignore[arg-type]
+
+
+def test_the_container_mounts_every_shard_of_the_family() -> None:
+    """Both shards are mounted, side by side, under their catalog names."""
+    command = LlamaServerEngine().render(
+        _container_request(hardware=Hardware(nvidia=True, nvidia_cdi=True), files=_sharded_files())
+    )
+    cmd = command.cmd
+    assert f"  -v {BLOB_1}:/models/model/{SHARD_1}:ro \\" in cmd
+    assert f"  -v {BLOB_2}:/models/model/{SHARD_2}:ro \\" in cmd
+    assert cmd.count(" -v ") == 2
+
+
+def test_the_container_loads_the_first_shard() -> None:
+    command = LlamaServerEngine().render(
+        _container_request(hardware=Hardware(nvidia=True, nvidia_cdi=True), files=_sharded_files())
+    )
+    cmd = command.cmd
+    assert f"  -m /models/model/{SHARD_1} \\" in cmd
+    assert f"-m /models/model/{SHARD_2}" not in cmd
+
+
+def test_the_host_paths_of_the_shards_ride_only_in_the_mounts() -> None:
+    command = LlamaServerEngine().render(
+        _container_request(hardware=Hardware(nvidia=True, nvidia_cdi=True), files=_sharded_files())
+    )
+    flags = command.cmd.split(IMAGE_REF)[1]
+    assert BLOB_1 not in flags
+    assert BLOB_2 not in flags
+
+
+def test_the_projector_is_mounted_under_its_catalog_name() -> None:
+    """The mount destination is the readable name, not the blob's hash."""
+    files = _sharded_files(mmproj=Path("/blobs/db3ccef7"), mmproj_name="mmproj-BF16.gguf")
+    command = LlamaServerEngine().render(
+        _container_request(hardware=Hardware(nvidia=True, nvidia_cdi=True), files=files)
+    )
+    cmd = command.cmd
+    assert "  -v /blobs/db3ccef7:/models/mmproj/mmproj-BF16.gguf:ro \\" in cmd
+    assert "  --mmproj /models/mmproj/mmproj-BF16.gguf \\" in cmd
+
+
+def test_a_family_of_one_mounts_one_file() -> None:
+    files = _sharded_files(shards=(_shard(SHARD_1, BLOB_1, 1),))
+    command = LlamaServerEngine().render(
+        _container_request(hardware=Hardware(nvidia=True, nvidia_cdi=True), files=files)
+    )
+    cmd = command.cmd
+    assert cmd.count(" -v ") == 1
+    assert f"  -v {BLOB_1}:/models/model/{SHARD_1}:ro \\" in cmd
+    assert f"  -m /models/model/{SHARD_1} \\" in cmd
+
+
+def test_the_binary_loads_the_family_from_the_link_directory() -> None:
+    """The binary deployment has no mounts, so the shards are linked."""
+    command = LlamaServerEngine().render(
+        _request(
+            files=_sharded_files(),
+            extra={"model_dir": "/data/models", "entry_id": "qwen4-35b-a3b-ud-q4-k-m"},
+        )
+    )
+    link_dir = Path("/data/models/qwen4-35b-a3b-ud-q4-k-m")
+    assert f"  --model {link_dir / SHARD_1} \\" in command.cmd
+    assert len(command.links) == 2
+    assert command.links[0].source == Path(BLOB_1)
+    assert command.links[0].link == link_dir / SHARD_1
+    assert command.links[1].link == link_dir / SHARD_2
+
+
+def test_the_binary_of_a_family_of_one_keeps_the_blob_path() -> None:
+    command = LlamaServerEngine().render(
+        _request(extra={"model_dir": "/data/models", "entry_id": "m"})
+    )
+    assert "  --model /models/model.gguf \\" in command.cmd
+    assert command.links == ()
+
+
+def test_the_link_names_carry_the_shard_suffix() -> None:
+    """llama.cpp derives the siblings from the name of the file it loads."""
+    command = LlamaServerEngine().render(
+        _request(
+            files=_sharded_files(),
+            extra={"model_dir": "/data/models", "entry_id": "qwen4-35b-a3b-ud-q4-k-m"},
+        )
+    )
+    for link in command.links:
+        assert re.search(r"-\d{5}-of-\d{5}\.gguf$", link.link.name)
+
+
+def test_the_binary_without_a_model_dir_keeps_the_blob_path() -> None:
+    """No link directory, no link: the blob is loaded as it was."""
+    command = LlamaServerEngine().render(_request(files=_sharded_files()))
+    assert "  --model /blobs/e726deb2 \\" in command.cmd
+    assert command.links == ()

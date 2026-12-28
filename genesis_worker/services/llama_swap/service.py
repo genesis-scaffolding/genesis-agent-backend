@@ -564,6 +564,7 @@ class LlamaSwapService(InferenceService):
             service_engine_keys=self._service_engine_keys(),
             engine_knobs=self._options.engines,
             engine_extra=self._engine_extra(),
+            model_dir=self._ctx.data_dir / "models",
             hardcoded_flags=(
                 tuple(self._options.hardcoded_flags)
                 if self._options.hardcoded_flags is not None
@@ -858,6 +859,7 @@ class LlamaSwapService(InferenceService):
             root=catalog.root,
             generated_at=catalog.generated_at,
             health_check_timeout_s=options.health_check_timeout_s,
+            model_dir=options.model_dir,
         )
 
     def last_generated_at(self) -> str | None:

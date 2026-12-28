@@ -33,6 +33,7 @@ from .base import (
     EngineIdentity,
     EngineModule,
     EngineRenderRequest,
+    ModelLink,
 )
 from .knobs import EngineKnob, EngineKnobSpec, FieldSource
 
@@ -303,18 +304,21 @@ class LlamaServerEngine(EngineModule):
         binary: str,
     ) -> EngineCommand:
         """The host-binary deployment: today's command, unchanged."""
+        links = model_links(request, files)
         cmd = render_llama_server_cmd(
             binary=binary,
             files=files,
             knobs=request.knobs,
             provenance=request.extra.get("provenance") or {},
             hardcoded_flags=request.extra.get("hardcoded_flags"),
+            model_path=str(links[0].link) if links else None,
         )
         return EngineCommand(
             cmd=cmd,
             proxy="http://127.0.0.1:${PORT}",
             env=env_for(request.option.backend, request.device),
             ttl=0,
+            links=links,
         )
 
     def _render_container(
@@ -375,6 +379,24 @@ class LlamaServerEngine(EngineModule):
         )
 
 
+def model_links(request: EngineRenderRequest, files: DetectedFileSet) -> tuple[ModelLink, ...]:
+    """The links the generator writes so the engine can load the family.
+
+    A split model is loaded from a directory of links: the shards sit
+    side by side under their catalog names, which is how llama.cpp finds
+    the siblings of the file it is given. A family of one needs no
+    directory.
+    """
+    if len(files.shards) < 2:
+        return ()
+    model_dir = request.extra.get("model_dir")
+    entry_id = request.extra.get("entry_id")
+    if not model_dir or not entry_id:
+        return ()
+    base = Path(str(model_dir)) / str(entry_id)
+    return tuple(ModelLink(source=shard.path, link=base / shard.name) for shard in files.shards)
+
+
 def render_llama_server_cmd(
     *,
     binary: str,
@@ -382,11 +404,15 @@ def render_llama_server_cmd(
     knobs: Mapping[str, Any],
     provenance: Mapping[str, Any],
     hardcoded_flags: tuple[str, ...] | None = None,
+    model_path: str | None = None,
 ) -> str:
     """The llama-server command line for one model, on the host.
 
     Reads the resolved knob values; the core hands over the values, the
     engine decides what they mean on the command line.
+
+    ``model_path`` overrides the file the server loads: a split family
+    is loaded from the link directory, not from the blob.
     """
     sections: list[str] = [f"{binary} \\"]
     sections.extend(
@@ -395,7 +421,7 @@ def render_llama_server_cmd(
             knobs=knobs,
             provenance=provenance,
             model_flag="--model",
-            model_path=str(files.main),
+            model_path=model_path if model_path is not None else str(files.main),
             mmproj_path=str(files.mmproj) if files.mmproj else None,
             draft_path=str(files.draft) if files.draft else None,
             template_path=_template_path(knobs),
@@ -584,25 +610,30 @@ def _container_mounts(
 ) -> tuple[tuple[ContainerFile, ...], Mapping[str, str]]:
     """The files mounted into the container, and their container paths.
 
-    Four host paths become read-only bind mounts: the main weight, the
-    mmproj, the MTP draft and the chat-template file. The mount source
-    is the resolved blob, not the snapshot symlink.
+    Every shard of the family is mounted read-only under its catalog
+    name, so the siblings sit side by side and llama.cpp finds them by
+    name. The projector and the draft ride in their own directories,
+    under the name the catalog gives them.
 
-    The container path carries a readable name: the catalog's name for
-    the weight file, and the blob's name for the rest (the catalog
-    names the entry's main file only).
+    The mount source is the resolved blob, not the snapshot symlink.
     """
     mounts: list[ContainerFile] = []
     paths: dict[str, str] = {}
-    if files.main is not None:
+    if files.shards:
+        for shard in files.shards:
+            mounts.append(ContainerFile(str(shard.path), f"{CONTAINER_MODEL_DIR}/{shard.name}"))
+        paths["model"] = f"{CONTAINER_MODEL_DIR}/{files.shards[0].name}"
+    elif files.main is not None:
         name = Path(files.filename).name or Path(files.main).name
         paths["model"] = f"{CONTAINER_MODEL_DIR}/{name}"
         mounts.append(ContainerFile(str(files.main), paths["model"]))
     if files.mmproj is not None:
-        paths["mmproj"] = f"{CONTAINER_MMPROJ_DIR}/{Path(files.mmproj).name}"
+        mmproj_name = files.mmproj_name or Path(files.mmproj).name
+        paths["mmproj"] = f"{CONTAINER_MMPROJ_DIR}/{mmproj_name}"
         mounts.append(ContainerFile(str(files.mmproj), paths["mmproj"]))
     if files.draft is not None:
-        paths["draft"] = f"{CONTAINER_DRAFT_DIR}/{Path(files.draft).name}"
+        draft_name = files.draft_name or Path(files.draft).name
+        paths["draft"] = f"{CONTAINER_DRAFT_DIR}/{draft_name}"
         mounts.append(ContainerFile(str(files.draft), paths["draft"]))
     template = _template_path(knobs)
     if template is not None:
@@ -652,6 +683,7 @@ __all__ = [
     "ContainerFile",
     "LlamaServerEngine",
     "env_for",
+    "model_links",
     "render_llama_server_cmd",
     "render_llama_server_container_cmd",
     "resolve_template_file",

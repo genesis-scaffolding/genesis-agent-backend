@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import shutil
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -66,6 +67,11 @@ from .recipes import (
 # before the payload is serialized: the files are written beside
 # config.yaml and mounted by the engine, not named in it.
 SIDECAR_KEY = "_sidecars"
+
+# The payload key the model links travel under. They are stripped
+# before the payload is serialized: the links are written beside
+# config.yaml and read by the engine's command, not named in it.
+LINKS_KEY = "_links"
 
 # The per-model override key that names the engine option for a model.
 ENGINE_OVERRIDE_KEY = "engine"
@@ -115,6 +121,11 @@ class BuildOptions:
     ``engine_extra`` is the per-engine-type context the service supplies
     (the radiance deployment: the render groups, the config directory).
 
+    ``model_dir`` is the directory the generator materialises the model
+    links in: a split family is loaded from a directory of links beside
+    the config, because llama.cpp finds a split model's siblings by
+    name, beside the file it is given.
+
     ``hardware`` is the host's GPU snapshot. An engine that runs in a
     container needs it to ask the daemon for the right GPU access
     (the NVIDIA OCI runtime, the CDI specs, the Vulkan render node).
@@ -130,6 +141,7 @@ class BuildOptions:
     service_engine_keys: Mapping[str, str] = field(default_factory=dict)
     engine_knobs: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     engine_extra: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    model_dir: Path | None = None
     # Always-injected cmd flags. ``None`` → :data:`DEFAULT_HARDCODED_FLAGS`;
     # a non-empty tuple replaces the default set wholesale. Supplied from
     # the service's ``hardcoded_flags`` option (status-page editable).
@@ -678,6 +690,7 @@ def evaluate_recipe(
         "reasoning_effort": reasoning_effort,
         "deployment": dict(options.engine_extra.get(module.engine_type, {})),
         "hardware": options.hardware,
+        "model_dir": str(options.model_dir) if options.model_dir else None,
     }
     request = EngineRenderRequest(
         option=option or _legacy_option(module.engine_type, files.model_kind),
@@ -928,6 +941,10 @@ def build_entry(
         )
     if sidecars:
         payload[SIDECAR_KEY] = sidecars
+    if command.links:
+        payload[LINKS_KEY] = [
+            {"source": str(link.source), "link": str(link.link)} for link in command.links
+        ]
     return entry_id, payload
 
 
@@ -996,6 +1013,7 @@ def emit_payload(
     for entry_id, data in entries:
         d = dict(data)
         d.pop(SIDECAR_KEY, None)
+        d.pop(LINKS_KEY, None)
         if "cmd" in d:
             d["cmd"] = _LiteralBlock(d["cmd"])
         models[entry_id] = d
@@ -1035,6 +1053,7 @@ def write_config(
     root: str,
     generated_at: str,
     health_check_timeout_s: int = 60,
+    model_dir: Path | None = None,
 ) -> bool:
     """Write ``config.yaml`` and the files it mounts. True iff anything changed.
 
@@ -1044,9 +1063,14 @@ def write_config(
 
     A radiance entry mounts a file of its own. It is written first: a
     reload can start a container at any moment, and the container needs the
-    file it mounts to be there.
+    file it mounts to be there. The model links are written for the same
+    reason: a split family is loaded from them.
     """
     changed = _write_sidecars(entries)
+    if _write_links(entries):
+        changed = True
+    if _prune_model_dirs(model_dir, entries):
+        changed = True
     payload = emit_payload(
         entries,
         root,
@@ -1086,6 +1110,49 @@ def _write_sidecars(entries: list[tuple[str, dict]]) -> bool:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
             changed = True
+    return changed
+
+
+def _write_links(entries: list[tuple[str, dict]]) -> bool:
+    """Write the model links the entries declare. True iff anything changed.
+
+    A link that already points at the right file is left alone; one that
+    points elsewhere is replaced.
+    """
+    changed = False
+    for _entry_id, data in entries:
+        for link in data.get(LINKS_KEY) or []:
+            source = Path(str(link["source"]))
+            dest = Path(str(link["link"]))
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.is_symlink() and dest.readlink() == source:
+                continue
+            if dest.is_symlink() or dest.exists():
+                dest.unlink()
+            dest.symlink_to(source)
+            changed = True
+    return changed
+
+
+def _prune_model_dirs(model_dir: Path | None, entries: list[tuple[str, dict]]) -> bool:
+    """Remove the link directories of families that are no longer served.
+
+    The links are symlinks, so nothing is duplicated on disk; a stale
+    directory would only outlive the model it was made for.
+    """
+    if model_dir is None or not model_dir.is_dir():
+        return False
+    keep = {
+        Path(str(link["link"])).parent.name
+        for _entry_id, data in entries
+        for link in data.get(LINKS_KEY) or []
+    }
+    changed = False
+    for child in sorted(model_dir.iterdir()):
+        if child.name in keep or child.is_symlink() or not child.is_dir():
+            continue
+        shutil.rmtree(child)
+        changed = True
     return changed
 
 
