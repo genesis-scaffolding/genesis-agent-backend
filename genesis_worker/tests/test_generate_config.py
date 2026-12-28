@@ -29,7 +29,7 @@ from genesis_worker.services.llama_swap.engines.base import (
     EngineRenderRequest,
     ModelKind,
 )
-from genesis_worker.services.llama_swap.engines.knobs import EngineKnobSpec
+from genesis_worker.services.llama_swap.engines.knobs import EngineKnob, EngineKnobSpec
 from genesis_worker.services.llama_swap.engines.radiance import (
     CONTAINER_CONFIG_PATH,
 )
@@ -1858,7 +1858,11 @@ class _SecondEngine(EngineModule):
     model_kinds = ("gguf",)
 
     def knob_spec(self) -> EngineKnobSpec:
-        return EngineKnobSpec()
+        # The engine declares a knob the llama-server also has: the
+        # recipe's knob must not reach this engine.
+        return EngineKnobSpec(
+            knobs=(EngineKnob(name="ctx_min", label="Fit context", kind="int", minimum=0),)
+        )
 
     def render(self, request: EngineRenderRequest) -> EngineCommand:
         model = request.files.main if request.files is not None else None
@@ -1920,6 +1924,190 @@ def test_the_module_follows_the_selected_option(two_engines: None, tmp_path: Pat
     assert selection.option.engine_type == "llamacpp2"
     assert config.engine_type == "llamacpp2"
     assert config.cmd == "llamacpp2 --model /tmp/vault/test/foo/m.gguf"
+
+
+# ---------------------------------------------------------------------------
+# One entry per family: the family is served by one engine
+# ---------------------------------------------------------------------------
+
+
+def _family_catalog(name: str = "org/Qwen4-35B-A3B") -> Catalog:
+    """One catalog entry: one model family."""
+    return Catalog(
+        root="/tmp/vault",
+        generated_at="2026-01-01T00:00:00+00:00",
+        content_hash="x",
+        entries=[_gguf_entry(name)],
+    )
+
+
+def _one_engine_recipes() -> Recipes:
+    """One recipe for the family."""
+    return Recipes(
+        default=Recipe(name="default"),
+        matchable=[Recipe(name="qwen4-35b", match="qwen4", engine="llama-server")],
+    )
+
+
+def _two_engine_recipes() -> Recipes:
+    """One family, two recipes: one per engine."""
+    return Recipes(
+        default=Recipe(name="default"),
+        matchable=[
+            Recipe(name="qwen4-35b", match="qwen4", engine="llama-server"),
+            Recipe(name="qwen4-35b-llamacpp2", match="qwen4", engine="llamacpp2"),
+        ],
+    )
+
+
+def _two_engine_options(tmp_path: Path, **overrides: Any) -> BuildOptions:
+    """The options of two engines that serve the gguf kind."""
+    values: dict[str, Any] = {
+        "repo_root": tmp_path,
+        "engine_options": (_engine_option("/opt/llama-server"), _second_engine_option()),
+    }
+    values.update(overrides)
+    return BuildOptions(**values)
+
+
+def test_a_single_engine_family_produces_one_entry(tmp_path: Path) -> None:
+    """One recipe for the family: one entry."""
+    entries = build_config(
+        _family_catalog(),
+        _one_engine_recipes(),
+        options=BuildOptions(
+            repo_root=tmp_path,
+            engine_options=(_engine_option("/opt/llama-server"),),
+        ),
+    )
+
+    assert len(entries) == 1
+
+
+def test_a_two_engine_family_produces_one_entry(two_engines: None, tmp_path: Path) -> None:
+    """Two engines for one family: one entry, not two.
+
+    The family's weights are served once, by one engine (ADR-060).
+    """
+    entries = build_config(
+        _family_catalog(),
+        _two_engine_recipes(),
+        options=_two_engine_options(tmp_path),
+    )
+
+    assert len(entries) == 1
+
+
+def test_the_cascade_picks_the_engine_that_serves_the_family(
+    two_engines: None, tmp_path: Path
+) -> None:
+    """The operator's choice for the kind decides which engine serves the family."""
+    entries = build_config(
+        _family_catalog(),
+        _two_engine_recipes(),
+        options=_two_engine_options(tmp_path, service_engine_keys={"gguf": "llamacpp2-cuda"}),
+    )
+
+    assert len(entries) == 1
+    _entry_id, payload = entries[0]
+    assert "llamacpp2" in str(payload["cmd"])
+
+
+def test_the_siblings_of_one_engine_still_both_emit(tmp_path: Path) -> None:
+    """Two use-case variants on one engine: two entries.
+
+    The siblings are the same family on the same engine (a thinking and
+    an instruct variant). They are not the two-engines-for-one-family
+    case, and they both serve the family (ADR-060).
+    """
+    recipes = Recipes(
+        default=Recipe(name="default"),
+        matchable=[
+            Recipe(name="qwen3.6-thinking", match="qwen3.6", engine="llama-server"),
+            Recipe(name="qwen3.6-instruct", match="qwen3.6", engine="llama-server"),
+        ],
+    )
+    entries = build_config(
+        _family_catalog("org/Qwen3.6-35B-A3B"),
+        recipes,
+        options=BuildOptions(
+            repo_root=tmp_path,
+            engine_options=(_engine_option("/opt/llama-server"),),
+        ),
+    )
+
+    assert len(entries) == 2
+
+
+def test_the_resolver_picks_one_recipe_for_a_two_engine_family(
+    two_engines: None, tmp_path: Path
+) -> None:
+    """The resolver itself drops the recipe of the engine that lost."""
+    path = tmp_path / "recipes.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "recipes": {
+                    "default": {"knobs": {"ctx_min": 8192}},
+                    "qwen4-35b": {"match": "qwen4", "engine": "llama-server"},
+                    "qwen4-35b-llamacpp2": {"match": "qwen4", "engine": "llamacpp2"},
+                }
+            }
+        )
+    )
+    recipes = Recipes.load(path)
+
+    with pytest.warns(UserWarning) as record:
+        resolved = recipes.resolve("org/Qwen4-35B-A3B")
+
+    assert [recipe.name for recipe in resolved.matched] == ["qwen4-35b"]
+    assert any("qwen4-35b-llamacpp2" in str(item.message) for item in record)
+
+
+def test_the_override_wins_and_the_recipe_knobs_are_dropped(
+    two_engines: None, tmp_path: Path
+) -> None:
+    """A per-model override naming another engine: it wins.
+
+    The recipe's knobs belong to the engine that was not selected, so
+    they are dropped, and the clash is reported (ADR-060).
+    """
+    recipes = Recipes(
+        default=Recipe(name="default"),
+        matchable=[
+            Recipe(
+                name="qwen4-35b",
+                match="qwen4",
+                engine="llama-server",
+                knobs={"ctx_min": 131072, "kv_cache": "q8_0"},
+                reasoning_effort=["low", "high"],
+            )
+        ],
+    )
+    report = evaluate_all_report(
+        _family_catalog(),
+        recipes,
+        overrides={"qwen4-35b-a3b": {"engine": "llamacpp2-cuda"}},
+        options=_two_engine_options(tmp_path),
+    )
+
+    assert not report.errors
+    config = report.configs["qwen4-35b-a3b"]
+    assert config.engine_type == "llamacpp2"
+    assert config.cmd.startswith("llamacpp2 ")
+    # The recipe's knobs belong to the llama-server engine: they are gone.
+    assert config.knobs.get("ctx_min") is None
+    assert "kv_cache" not in config.knobs
+    # The recipe's engine-agnostic fields are not knobs: they stay.
+    assert config.reasoning_effort == ["low", "high"]
+    selection = config.engine_selection
+    assert selection is not None
+    assert selection.source == "override"
+    warnings = " ".join(selection.warnings)
+    assert "qwen4-35b" in warnings
+    assert "llama-server" in warnings
+    assert "llamacpp2" in warnings
+    assert "kv_cache" in warnings
 
 
 # ---------------------------------------------------------------------------

@@ -183,6 +183,22 @@ class EngineModule(ABC):
     # host-binary deployment narrows this to the container kinds.
     acquisition_kinds: ClassVar[tuple[str, ...]] = ("github_release", "docker_image")
 
+    def kind_label(self, model_kind: str) -> str:
+        """How this engine names the model kind it serves.
+
+        The UI asks the engine that serves a kind how to name it, so
+        the core keeps no table of kinds and engine names.
+        """
+        return model_kind.upper()
+
+    def container_model_path(self, filename: str) -> str | None:
+        """The path the model file takes inside the engine's container.
+
+        ``None`` when there is no single container path to show: the
+        editor shows the host path alone.
+        """
+        return None
+
     def resolve_identity(
         self,
         record: InstallableRecord,

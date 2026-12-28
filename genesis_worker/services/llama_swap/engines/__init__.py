@@ -143,6 +143,11 @@ def engine_types_for_kind(model_kind: str) -> tuple[str, ...]:
     return tuple(module.engine_type for module in _REGISTRY.modules_for_kind(model_kind))
 
 
+def engine_modules_for_kind(model_kind: str) -> tuple[EngineModule, ...]:
+    """The engine modules that serve a model kind, in registration order."""
+    return _REGISTRY.modules_for_kind(model_kind)
+
+
 def discovery_errors() -> Mapping[str, str]:
     """The engine modules that failed to load, and why."""
     return _REGISTRY.errors()
@@ -163,6 +168,7 @@ __all__ = [
     "engine_acquisition_kinds",
     "engine_module",
     "engine_module_for_kind",
+    "engine_modules_for_kind",
     "engine_types_for_kind",
     "known_engine_types",
     "register",

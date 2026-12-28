@@ -14,7 +14,9 @@ import yaml
 from genesis_worker import GenesisWorker
 from genesis_worker.contracts.host import Hardware, HostInfo
 from genesis_worker.services.llama_swap import LlamaSwapService
-from genesis_worker.services.llama_swap.engines.base import Deployment
+from genesis_worker.services.llama_swap.engines.base import Deployment, EngineOption
+from genesis_worker.services.llama_swap.engines.llama_server import LlamaServerEngine
+from genesis_worker.services.llama_swap.engines.radiance import RadianceEngine
 from genesis_worker.services.llama_swap.generate_config import (
     is_config_stale,
     read_generated_at,
@@ -1315,4 +1317,66 @@ def test_the_install_hint_names_the_option_to_install(tmp_path: Path) -> None:
     hint = svc.engine_install_hint()
     assert hint is not None
     assert "llama-server-" in hint
+    assert "Binaries" in hint
+
+
+# ---------------------------------------------------------------------------
+# The engine, not the model kind: the legacy path and the legacy variant
+# ---------------------------------------------------------------------------
+
+
+def test_the_legacy_path_excludes_the_legacy_engine_not_the_kind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The legacy path is the llama-server engine's: another engine's options stay."""
+    svc = LlamaSwapService(service_ctx(tmp_path, options={"llama_server_variant": None}))
+    other = EngineOption(
+        name="llamacpp2-cuda",
+        engine_type="llamacpp2",
+        key="llamacpp2-cuda",
+        backend="cuda",
+        model_kinds=("gguf",),
+    )
+    monkeypatch.setattr(svc, "engine_options", lambda: (other,))
+    assert svc._generation_engine_options() == (other,)  # noqa: SLF001
+
+
+def test_the_legacy_variant_fills_the_kinds_of_the_legacy_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The legacy variant is the legacy engine's choice: it stands for its kinds."""
+    monkeypatch.setattr(LlamaServerEngine, "model_kinds", ("gguf", "rad"))
+    svc = LlamaSwapService(service_ctx(tmp_path, options={"llama_server_variant": "cuda"}))
+    assert svc._service_engine_keys() == {"gguf": "cuda", "rad": "cuda"}  # noqa: SLF001
+
+
+def test_the_legacy_variant_follows_the_legacy_engine_on_the_write_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The choice for a kind the legacy engine serves is the legacy variant."""
+    monkeypatch.setattr(LlamaServerEngine, "model_kinds", ("gguf", "rad"))
+    svc = LlamaSwapService(service_ctx(tmp_path))
+    svc.set_service_engine_key("rad", "cpu")
+    assert svc.llama_server_variant == "cpu"
+
+
+def test_the_legacy_variant_names_the_legacy_engine_records_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another engine that serves the same kind is not the legacy engine's choice."""
+    monkeypatch.setattr(RadianceEngine, "model_kinds", ("gguf", "rad"))
+    svc = LlamaSwapService(service_ctx(tmp_path))
+    assert "radiance" not in svc.variant_keys()
+
+
+def test_the_install_hint_names_the_engine_not_the_kind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No engine option at all: the message names the engine to install."""
+    svc = LlamaSwapService(service_ctx(tmp_path, options={"llama_server_variant": "auto"}))
+    monkeypatch.setattr(svc, "engine_options", lambda: ())
+    hint = svc.engine_install_hint()
+    assert hint is not None
+    assert "llama-server" in hint
+    assert "GGUF" not in hint
     assert "Binaries" in hint

@@ -11,6 +11,7 @@ engine's own spec validates it.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -180,13 +181,25 @@ class Recipes(BaseModel):
                 matchable.append(r)
         return cls(default=default, matchable=matchable)
 
-    def resolve(self, model_name: str, *, model_kind: ModelKind | None = None) -> ResolvedRecipes:
+    def resolve(
+        self,
+        model_name: str,
+        *,
+        model_kind: ModelKind | None = None,
+        preferred_engine: str | None = None,
+    ) -> ResolvedRecipes:
         """Return which recipes match this model and which keyword won.
 
         A recipe tagged with an engine type applies to the model kinds
         that engine's module serves. Untagged recipes apply to every kind.
         Omitting ``model_kind`` preserves the historical behaviour of
         considering every recipe.
+
+        A family is served by one engine: recipes naming different
+        engines compete and one of them wins (see
+        :func:`_one_engine_per_family`). ``preferred_engine`` is the
+        engine the cascade would pick for this kind with no recipe
+        narrowing; it decides a tie between equally specific recipes.
         """
         base = model_name.split("/", 1)[-1] if "/" in model_name else model_name
         norm_model = _normalize(base)
@@ -222,16 +235,89 @@ class Recipes(BaseModel):
         for kw in keywords:
             if not any(kw in kept_kw for kept_kw in kept):
                 kept.add(kw)
-        # winner_keyword is the longest kept; winner_recipe is the first
-        # recipe whose keyword equals the winner.
-        winner_kw = next(iter(kept))
-        winner_recipe = next(r for r, kw in matched if kw == winner_kw)
+
+        survivors = _one_engine_per_family(
+            [(r, kw) for r, kw in matched if kw in kept],
+            preferred_engine=preferred_engine,
+        )
+        # winner_keyword is the longest keyword among the survivors;
+        # winner_recipe is the first recipe whose keyword equals it.
+        winner_kw = max(kw for _, kw in survivors)
+        winner_recipe = next(r for r, kw in survivors if kw == winner_kw)
 
         return ResolvedRecipes(
-            matched=[r for r, kw in matched if kw in kept],
+            matched=[r for r, _ in survivors],
             winner_keyword=winner_kw,
             winner_recipe=winner_recipe,
         )
+
+
+def _one_engine_per_family(
+    pairs: list[tuple[Recipe, str]],
+    *,
+    preferred_engine: str | None,
+) -> list[tuple[Recipe, str]]:
+    """The recipes that serve one family: one engine's worth.
+
+    A family is one entry in the config, so it is served by one engine.
+    Recipes naming the same engine are siblings — different use-case
+    variants of one family on one engine — and all of them serve it.
+    Recipes naming different engines compete: the most specific match
+    wins, a recipe naming an engine beats one naming none, and a tie
+    goes to the engine the cascade would pick, then to the declaration
+    order.
+
+    The recipes that lose are set aside, with a warning.
+    """
+    groups: dict[str | None, list[tuple[Recipe, str]]] = {}
+    order: dict[str | None, int] = {}
+    for index, (recipe, kw) in enumerate(pairs):
+        groups.setdefault(recipe.engine, []).append((recipe, kw))
+        order.setdefault(recipe.engine, index)
+    if len(groups) <= 1:
+        return pairs
+
+    winner = min(
+        groups,
+        key=lambda engine: _group_rank(engine, groups[engine], order[engine], preferred_engine),
+    )
+    survivors = [pair for pair in pairs if pair[0].engine == winner]
+    dropped = [recipe for recipe, _ in pairs if recipe.engine != winner]
+    warnings.warn(
+        _set_aside(dropped, winner),
+        stacklevel=2,
+    )
+    return survivors
+
+
+def _group_rank(
+    engine: str | None,
+    items: list[tuple[Recipe, str]],
+    order: int,
+    preferred_engine: str | None,
+) -> tuple[int, int, int, int]:
+    """How a group of recipes ranks: the most specific match wins."""
+    longest = max(len(kw) for _, kw in items)
+    return (
+        -longest,
+        0 if engine is not None else 1,
+        0 if preferred_engine is not None and engine == preferred_engine else 1,
+        order,
+    )
+
+
+def _set_aside(dropped: list[Recipe], winner: str | None) -> str:
+    """The warning: the family's other engines were set aside."""
+    names = ", ".join(repr(recipe.name) for recipe in dropped)
+    one = len(dropped) == 1
+    subject = "the recipe" if one else "the recipes"
+    verb = "names" if one else "name"
+    aside = "it was set aside" if one else "they were set aside"
+    served = f"the {winner!r} engine" if winner is not None else "the engine the cascade picks"
+    return (
+        f"{subject} {names} {verb} another engine, so {aside}: "
+        f"the family is served by {served} (one entry per family)"
+    )
 
 
 def _check_engine_type(recipe: Recipe) -> None:

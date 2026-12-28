@@ -15,8 +15,6 @@ import streamlit as st
 
 from genesis_worker.contracts.host import ComputeDevice, CpuDevice, GpuDevice
 from genesis_worker.services.llama_swap.engines import engine_module
-from genesis_worker.services.llama_swap.engines.base import ModelKind
-from genesis_worker.services.llama_swap.engines.radiance import container_model_path
 from genesis_worker.services.llama_swap.generate_config import EvaluatedConfig, FieldSource
 from genesis_worker.services.llama_swap.ui._knob_form import render_knob_form
 
@@ -357,9 +355,12 @@ with st.container(border=True):
 
             st.markdown("**Files** _(auto-detected)_")
             if cfg.files.main:
-                if cfg.model_kind == ModelKind.RAD:
+                container_path = engine_module(cfg.engine_type).container_model_path(
+                    cfg.files.filename
+                )
+                if container_path is not None:
                     st.markdown(f"- host model:      `{cfg.files.main}`")
-                    st.markdown(f"- container model: `{container_model_path(cfg.files.filename)}`")
+                    st.markdown(f"- container model: `{container_path}`")
                 elif len(cfg.files.shards) > 1:
                     st.markdown(f"- family:  `{cfg.files.family}`")
                     for shard in cfg.files.shards:

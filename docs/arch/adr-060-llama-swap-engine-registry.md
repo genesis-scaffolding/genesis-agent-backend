@@ -554,14 +554,82 @@ model and the engine that renders it:
   *knob-validation target* (a tagged recipe's knobs are validated against
   its engine's spec). The legacy path — no engine option serves the model
   — falls back to the kind's engine, as before.
-- **The recipe's engine tag narrows the candidates before the per-model
-  override is looked up.** An override or a service-level choice that
-  names an option of another engine is set aside, and the recipe's engine
-  wins. The set-aside is reported: the warning names the recipe, the
-  engine tag it targets and the choice that was set aside. The
-  service-level choice was dropped silently before; under a second engine
-  for one kind that is the common case.
+- **The recipe's engine tag narrows the candidates.** A service-level
+  choice that names an option of another engine is set aside, and the
+  recipe's engine wins. The set-aside is reported: the warning names
+  the recipe, the engine tag it targets and the choice that was set
+  aside. The service-level choice was dropped silently before; under a
+  second engine for one kind that is the common case. The per-model
+  override was set aside the same way; the amendment below changes
+  that.
 
 The single-file, single-engine case is unchanged, byte for byte: with one
 engine per kind, the option's engine type is the recipe's tag (or the
 kind's only engine), so the same module renders the same command.
+
+**The design review of 2026-12-28, part two (one engine per family, and the
+last kind⇒engine leaks).**
+
+The first part of the review made the module follow the selected option. It
+left five questions open. They are settled here.
+
+**One entry per family (M2).** A family — one set of weight files — is one
+entry in `config.yaml`, so it is served by one engine. Two recipes naming
+the same family on two engines no longer produce two entries for the same
+weights; the resolver keeps one engine's worth of them:
+
+- Recipes naming the **same** engine are siblings — different use-case
+  variants of one family on one engine, like the bundled `qwen3.6-thinking`
+  and `qwen3.6-instruct` — and all of them serve the family. Two entries,
+  as before.
+- Recipes naming **different** engines compete. The most specific match
+  wins (the longest keyword, as in the shadowing rule); a recipe that names
+  an engine beats one that names none; a tie goes to the engine the cascade
+  would pick for that kind — the operator's per-kind choice, else the
+  hardware affinity — and finally to the order the recipes are declared in.
+  The recipes that lose are set aside, and the set-aside is reported.
+
+The engine of the entry is the cascade's answer, in the cascade's order: the
+per-model override, then the recipe's engine tag narrowing, then the
+service-level choice for the kind, then the hardware affinity. The recipe's
+engine tag is a narrowing hint, not a lock.
+
+**The contradiction is loud (M3).** When the recipe's engine tag and the
+selected engine disagree — a per-model override naming another engine's
+option — the override wins: it is the operator's explicit choice for that
+model. The recipe's knobs belong to the engine that was not selected, so
+they are dropped, and the clash is reported: the warning names the recipe,
+its engine tag, the engine that was selected and the knobs that were
+dropped. Before this, the recipe's engine tag narrowed the candidates
+*before* the override was looked up, so the override was set aside and the
+conflict could not arise.
+
+**The kind vocabulary is closed (M5).** `ModelKind` is a fixed two-member
+enum (`GGUF`, `RAD`) and `model_kind_for_file` is the fixed extension→kind
+mapping. The registry treats kinds as open strings — a module may declare
+`model_kinds=("gguf", "awq")` — but nothing in the core can produce a kind
+outside the enum. Adding a kind (safetensors, say) is a **core change**:
+edit `ModelKind` and `model_kind_for_file` by hand. It is not a registry or
+plugin action, and this ADR does not open the enum.
+
+**The knob spec is per engine, not per (engine, kind) (M7).** An engine
+declares one knob vocabulary — `EngineModule.knob_spec()` — and that
+vocabulary serves every kind the engine serves. Today each engine serves
+exactly one kind, so one spec is unambiguous. If an engine ever serves two
+kinds with different dialects, the spec has to gain a kind dimension: a
+change to the module interface, not a knob-naming convention. It is not
+built here.
+
+**The last kind⇒engine leaks (M6).** Five places used a model kind as a
+synonym for an engine. They ask the engine now:
+
+| place | before | now |
+|---|---|---|
+| `ui/status.py` | `_KIND_NAMES = {"gguf": "GGUF", "rad": "radiance"}` — a kind→engine-name table | the engine module names the kind it serves (`EngineModule.kind_label`) |
+| `service.py` `_generation_engine_options` | the legacy path dropped every option whose kinds contain `gguf` | the legacy path drops the legacy engine's options (`llama-server`), not a kind's |
+| `service.py` `_service_engine_keys`, `set_service_engine_key` | the legacy variant was wired into the GGUF kind's slot | the legacy variant is the legacy engine's choice: it stands for the kinds that engine serves |
+| `service.py` `engine_install_hint` | "add an engine option for GGUF models" | the message names the engine |
+| `ui/config_editor.py` | `if cfg.model_kind == ModelKind.RAD:` — the radiance branch | the engine module names the container path of the model (`EngineModule.container_model_path`) |
+
+The single-engine case is unchanged: one engine serves one kind, so the
+engine's own answer is the kind's answer.

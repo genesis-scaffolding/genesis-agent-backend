@@ -166,9 +166,15 @@ def test_the_service_key_set_aside_by_the_recipe_warns() -> None:
     assert any("qwen4-35b" in str(item.message) for item in record)
 
 
-def test_the_per_model_override_set_aside_by_the_recipe_warns() -> None:
-    """The recipe's engine tag wins over the per-model override, and says so."""
-    with pytest.warns(UserWarning):
+def test_the_per_model_override_wins_over_the_recipe_and_is_reported() -> None:
+    """The override names another engine: it wins, and the clash is reported.
+
+    The per-model override is the operator's explicit choice for this
+    model, so it wins over the recipe's engine tag. The recipe's
+    engine-specific knobs belong to the engine that was not selected,
+    so they are dropped (ADR-060).
+    """
+    with pytest.warns(UserWarning) as record:
         selection = _select(
             device=NVIDIA,
             options=TWO_ENGINES,
@@ -177,15 +183,15 @@ def test_the_per_model_override_set_aside_by_the_recipe_warns() -> None:
             recipe_name="qwen4-35b",
         )
 
-    assert selection.option == CUDA
-    assert selection.source == "recipe"
+    assert selection.option == LLAMACPP2
+    assert selection.source == "override"
     assert selection.error is None
     assert selection.warnings
     message = selection.warnings[0]
     assert "qwen4-35b" in message
     assert "llama-server" in message
-    assert "llamacpp2-cuda" in message
-    assert "set aside" in message
+    assert "llamacpp2" in message
+    assert any("qwen4-35b" in str(item.message) for item in record)
 
 
 def test_an_override_of_the_recipe_engine_is_honoured() -> None:

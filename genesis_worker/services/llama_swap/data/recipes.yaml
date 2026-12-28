@@ -19,6 +19,28 @@
 #   tag to let the recipe apply to either engine — its knobs then reach only
 #   the engines that declare them.
 #
+#   ONE ENTRY PER FAMILY. A family — one set of weight files — is one entry
+#   in config.yaml, so it is served by one engine. Two recipes naming the
+#   same family on two engines do not produce two entries for the same
+#   weights: the resolver keeps one engine's worth of them.
+#
+#     - Recipes naming the SAME engine are SIBLINGS — different use-case
+#       variants of one family on one engine (qwen3.6-thinking and
+#       qwen3.6-instruct) — and all of them emit an entry.
+#     - Recipes naming DIFFERENT engines compete. The most specific match
+#       wins (the longest keyword, as in the shadowing rule); a recipe that
+#       names an engine beats one that names none; a tie goes to the engine
+#       the cascade would pick for that model kind — the operator's per-kind
+#       choice, else the hardware affinity — and finally to the order the
+#       recipes are declared in. The recipes that lose are set aside, and the
+#       set-aside is reported.
+#
+#   The engine tag is a NARROWING HINT, not a lock. The engine that serves a
+#   model is the cascade's answer: the per-model override first (it wins
+#   across engines — the recipe's engine-specific knobs are then dropped and
+#   the clash is reported), then this tag, then the service-level choice for
+#   the model kind, then the hardware affinity.
+#
 # knobs:                     (optional)
 #   The engine's knobs. The keys are the knob names the engine declares;
 #   the values are in the engine's own vocabulary. The llama-server knobs:

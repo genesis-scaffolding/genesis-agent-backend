@@ -68,11 +68,26 @@ def select_engine_option(
     warning names it), ``service_keys`` the service-level choice per
     model kind.
 
-    The recipe's engine tag narrows the candidates: a choice that names
-    an option of another engine is set aside, with a warning. The
-    recipe's engine wins.
+    The per-model override wins, across engines too: it is the
+    operator's explicit choice for this model, and the recipe's engine
+    tag is set aside with a warning. The recipe's engine tag narrows
+    the candidates otherwise, and a service-level choice that names an
+    option of another engine is set aside too.
     """
     candidates = [option for option in options if model_kind in option.model_kinds]
+
+    if override_key:
+        match = _by_key(candidates, override_key)
+        if match is not None:
+            conflict = _conflict(recipe_name, recipe_type, match)
+            if conflict:
+                warnings.warn(conflict, stacklevel=2)
+            return _explicit(match, "override", device, set_aside=(conflict,) if conflict else ())
+        return EngineSelection(
+            None,
+            "override",
+            error=_override_error(override_key, candidates, options, model_kind),
+        )
 
     pool = candidates
     source: SelectionSource = "default"
@@ -87,19 +102,6 @@ def select_engine_option(
             )
 
     set_aside: tuple[str, ...] = ()
-
-    if override_key:
-        match = _by_key(pool, override_key)
-        if match is not None:
-            return _explicit(match, "override", device)
-        if _by_key(candidates, override_key) is None:
-            return EngineSelection(
-                None,
-                "override",
-                error=_override_error(override_key, candidates, options, model_kind),
-            )
-        set_aside = (_set_aside(recipe_name, recipe_type, override_key, "per-model override"),)
-        warnings.warn(set_aside[0], stacklevel=2)
 
     service_key = service_keys.get(model_kind)
     if service_key:
@@ -169,6 +171,28 @@ def _set_aside(
     recipe = f"the recipe {recipe_name!r}" if recipe_name else "the recipe"
     engine = f"the {recipe_type!r} engine" if recipe_type else "the recipe's engine"
     return f"{recipe} targets {engine}, so the {kind} {choice!r} was set aside"
+
+
+def _conflict(
+    recipe_name: str | None,
+    recipe_type: str | None,
+    option: EngineOption,
+) -> str:
+    """The warning: the recipe's engine tag and the chosen engine disagree.
+
+    The per-model override wins, so the recipe's engine tag is the one
+    set aside: the knobs it carries belong to the engine that was not
+    selected and are dropped. Empty when the two agree.
+    """
+    if not recipe_type or recipe_type == option.engine_type:
+        return ""
+    recipe = f"the recipe {recipe_name!r}" if recipe_name else "the recipe"
+    engine = f"the {recipe_type!r} engine" if recipe_type else "the recipe's engine"
+    chosen = option.key or option.name
+    return (
+        f"{recipe} targets {engine}, but the {option.engine_type!r} engine was selected "
+        f"(option {chosen!r}): the recipe's engine tag was set aside"
+    )
 
 
 def _explicit(

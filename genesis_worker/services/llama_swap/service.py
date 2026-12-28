@@ -36,8 +36,10 @@ from .engines import (
     UnknownEngineType,
     engine_acquisition_kinds,
     engine_module,
+    engine_types_for_kind,
 )
-from .engines.base import Deployment, EngineIdentity, EngineOption, ModelKind
+from .engines.base import Deployment, EngineIdentity, EngineOption
+from .engines.llama_server import LlamaServerEngine
 from .engines.radiance import RADIANCE_INSTALLABLE_NAME
 from .engines.selection import select_engine_option
 from .export_pi_config import build_provider_from_configs, write_models_json
@@ -59,6 +61,11 @@ from .options import LlamaSwapOptions
 from .overrides import OverridesStore
 from .recipes import BUNDLED_RECIPES_PATH, Recipe, Recipes, RecipesOverlayStore, RecipesStore
 from .record_store import RecordStore
+
+# The engine the pre-registry path is about: the operator's own
+# hand-built llama-server, which is not one of the managed engine
+# options. The legacy variant setting is that engine's choice.
+LEGACY_ENGINE_TYPE = LlamaServerEngine.engine_type
 
 
 class LlamaSwapService(InferenceService):
@@ -234,21 +241,26 @@ class LlamaSwapService(InferenceService):
         """What to install when no engine option serves this host.
 
         The cascade names the option the hardware wants; the message says
-        to install it via the Binaries page.
+        to install it via the Binaries page. The fallback names the
+        engine, not the model kind: what the operator installs is an
+        engine.
         """
-        selection = select_engine_option(
-            model_kind=ModelKind.GGUF.value,
-            options=self.engine_options(),
-            device=self.effective_default_device,
-            override_key=None,
-            recipe_type=None,
-            service_keys=self._service_engine_keys(),
-        )
-        if selection.error is None:
-            return None
-        if selection.option is not None:
-            return selection.error
-        return "add an engine option for GGUF models via the Binaries page"
+        for kind in self._legacy_engine_kinds():
+            selection = select_engine_option(
+                model_kind=kind,
+                options=self.engine_options(),
+                device=self.effective_default_device,
+                override_key=None,
+                recipe_type=None,
+                service_keys=self._service_engine_keys(),
+            )
+            if selection.error is None:
+                continue
+            if selection.option is not None:
+                return selection.error
+            engines = ", ".join(engine_types_for_kind(kind))
+            return f"add an engine option ({engines}) via the Binaries page"
+        return None
 
     def set_installable_records(self, user_records: list[InstallableRecord]) -> None:
         """Replace the in-memory user records and rebuild the installables."""
@@ -322,17 +334,16 @@ class LlamaSwapService(InferenceService):
         return self._options.llama_server_variant
 
     def variant_keys(self) -> list[str]:
-        """The selection keys the service-level GGUF choice can name.
+        """The selection keys the service-level choice can name.
 
-        The legacy ``llama_server_variant`` setting is the service-level
-        choice for GGUF models, so it names the records of the engines
-        that serve them — not the keys of the engines that serve other
-        model kinds.
+        The legacy ``llama_server_variant`` setting is the legacy
+        engine's choice, so it names that engine's records — not the
+        keys of the engines that serve other model kinds.
         """
         return [
             option.key
             for option in self.engine_options()
-            if option.key is not None and ModelKind.GGUF.value in option.model_kinds
+            if option.key is not None and option.engine_type == LEGACY_ENGINE_TYPE
         ]
 
     def set_llama_server_variant(self, variant: str | None) -> None:
@@ -390,7 +401,7 @@ class LlamaSwapService(InferenceService):
                 raise ValueError(f"no engine option {key!r} serves {kind} models")
             keys[kind] = key
         self._options.service_engine_keys = keys
-        if kind == ModelKind.GGUF.value:
+        if kind in self._legacy_engine_kinds():
             self._options.llama_server_variant = "auto" if key is None else key
 
     # --- default GPU -------------------------------------------------------
@@ -589,20 +600,30 @@ class LlamaSwapService(InferenceService):
             }
         }
 
+    def _legacy_engine_kinds(self) -> tuple[str, ...]:
+        """The model kinds the legacy engine serves.
+
+        The legacy ``llama_server_variant`` setting is that engine's
+        choice, so it stands for the kinds the engine serves — not for
+        one hard-coded kind.
+        """
+        return engine_module(LEGACY_ENGINE_TYPE).model_kinds
+
     def _service_engine_keys(self) -> dict[str, str]:
         """The service-level engine choice, per model kind.
 
         The option slice names the selection key per kind ("for GGUF
         models I want the CUDA build"). The legacy variant setting fills
-        the GGUF kind when the slice does not name it; ``auto`` leaves the
-        choice to the cascade (the hardware affinity decides), and the
-        legacy path names no engine option at all — the operator's own
-        hand-built binary is not one of them.
+        the kinds of the legacy engine when the slice does not name
+        them; ``auto`` leaves the choice to the cascade (the hardware
+        affinity decides), and the legacy path names no engine option at
+        all — the operator's own hand-built binary is not one of them.
         """
         keys = dict(self._options.service_engine_keys)
         variant = self._options.llama_server_variant
         if variant not in (None, "auto"):
-            keys.setdefault(ModelKind.GGUF.value, variant)
+            for kind in self._legacy_engine_kinds():
+                keys.setdefault(kind, variant)
         return keys
 
     def _generation_engine_options(self) -> tuple[EngineOption, ...]:
@@ -617,9 +638,10 @@ class LlamaSwapService(InferenceService):
         options = self.engine_options()
         if self.llama_server_variant is not None:
             return options
-        if ModelKind.GGUF.value in self._options.service_engine_keys:
+        legacy_kinds = self._legacy_engine_kinds()
+        if any(kind in self._options.service_engine_keys for kind in legacy_kinds):
             return options
-        return tuple(option for option in options if ModelKind.GGUF.value not in option.model_kinds)
+        return tuple(option for option in options if option.engine_type != LEGACY_ENGINE_TYPE)
 
     def _require_installed_engine(self) -> None:
         """Fail loud when the service-level engine choice is not installed.

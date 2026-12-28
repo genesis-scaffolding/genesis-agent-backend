@@ -435,6 +435,28 @@ def _display_stem(files: DetectedFileSet) -> str:
     return files.family or _strip_weight_extension(files.filename)
 
 
+def _preferred_engine(model_kind: ModelKind, options: BuildOptions) -> str | None:
+    """The engine the cascade would pick for this kind, with no recipe narrowing.
+
+    Two recipes may name the same family on different engines; the one
+    whose engine the operator's choice — or the hardware — picks serves
+    the family. The device is the service-level one: the per-model pin
+    is resolved later, when the model is evaluated.
+
+    ADR-060: one entry per family.
+    """
+    selection = select_engine_option(
+        model_kind=model_kind.value,
+        options=options.engine_options,
+        device=options.device,
+        override_key=None,
+        recipe_type=None,
+        service_keys=options.service_engine_keys,
+    )
+    option = selection.option
+    return option.engine_type if option is not None else None
+
+
 def _legacy_entry_id(shard_name: str, recipe: Recipe, multi_match: bool) -> str:
     """The entry id a shard carried before the families replaced the shards.
 
@@ -561,7 +583,11 @@ def walk_models(
                 )
 
             for file_set in detection.file_sets:
-                resolved = recipes.resolve(entry.name, model_kind=file_set.model_kind)
+                resolved = recipes.resolve(
+                    entry.name,
+                    model_kind=file_set.model_kind,
+                    preferred_engine=_preferred_engine(file_set.model_kind, options),
+                )
                 if not resolved.matched:
                     continue
                 multi = len(resolved.matched) > 1
@@ -706,16 +732,41 @@ def _knob_layers(
     module: EngineModule,
     spec: EngineKnobSpec,
     options: BuildOptions,
+    *,
+    drop_recipe: bool = False,
 ) -> KnobLayers:
-    """The layers the knobs resolve through."""
+    """The layers the knobs resolve through.
+
+    ``drop_recipe`` empties the recipe's layer: the recipe names
+    another engine, so its knobs belong to that engine and are not
+    this model's.
+    """
     service = dict(options.engine_knobs.get(module.engine_type, {}))
     validate_knobs(spec, service, source=f"the {module.engine_type} service option slice")
     return KnobLayers(
         override=_override_knobs(ovr, spec, module),
-        recipe=_recipe_knobs(recipe, spec),
+        recipe={} if drop_recipe else _recipe_knobs(recipe, spec),
         default_recipe=_recipe_knobs(default_recipe, spec),
         service=service,
         computed={},
+    )
+
+
+def _engine_conflict(recipe: Recipe, option: EngineOption | None) -> str | None:
+    """The recipe's engine tag and the selected engine disagree.
+
+    The per-model override is the operator's explicit choice, so it
+    wins: the recipe's knobs belong to the engine that was not
+    selected and are dropped. The conflict is reported, knobs and all.
+    """
+    if recipe.engine is None or option is None or recipe.engine == option.engine_type:
+        return None
+    knobs = ", ".join(sorted(recipe.knobs))
+    dropped = f"its knobs ({knobs}) were dropped" if knobs else "its knobs were dropped"
+    return (
+        f"the recipe {recipe.name!r} targets the {recipe.engine!r} engine, but the "
+        f"{option.engine_type!r} engine was selected: {dropped}, because they belong "
+        f"to that engine"
     )
 
 
@@ -769,11 +820,25 @@ def evaluate_recipe(
     option = selection.option
     identity = option.identity if option is not None else None
 
+    # --- the recipe's engine tag against the engine that was selected ---
+    # The per-model override wins across engines, so the recipe's
+    # engine-specific knobs are dropped when the two disagree.
+    conflict = _engine_conflict(recipe, option)
+    if conflict is not None:
+        selection = replace(selection, warnings=(*selection.warnings, conflict))
+
     # --- the knobs ---
     spec = module.knob_spec()
 
-    # --- the knobs ---
-    layers = _knob_layers(recipe, default_recipe, ovr, module, spec, options)
+    layers = _knob_layers(
+        recipe,
+        default_recipe,
+        ovr,
+        module,
+        spec,
+        options,
+        drop_recipe=conflict is not None,
+    )
     hardcoded_flags = (
         tuple(options.hardcoded_flags)
         if options.hardcoded_flags is not None

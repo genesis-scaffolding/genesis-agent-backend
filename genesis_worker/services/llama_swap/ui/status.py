@@ -8,7 +8,9 @@ import streamlit as st
 
 from genesis_worker.contracts import InstallState
 from genesis_worker.contracts.host import ComputeDevice, CpuDevice, GpuDevice
-from genesis_worker.services.llama_swap.engines.base import Deployment, EngineOption, ModelKind
+from genesis_worker.services.llama_swap.engines import engine_modules_for_kind
+from genesis_worker.services.llama_swap.engines.base import Deployment, EngineOption
+from genesis_worker.services.llama_swap.engines.llama_server import LlamaServerEngine
 from genesis_worker.services.llama_swap.engines.selection import (
     EngineSelection,
     select_engine_option,
@@ -116,7 +118,10 @@ with st.container(border=True):
 # picks the option and the page says why.
 AUTO = "auto"
 
-_KIND_NAMES = {"gguf": "GGUF", "rad": "radiance"}
+# The model kinds the legacy engine serves: the operator's own
+# hand-built llama-server serves those models while no managed variant
+# is configured.
+LEGACY_ENGINE_KINDS = LlamaServerEngine.model_kinds
 
 # Why the cascade landed on the option it did.
 _WHY = {
@@ -125,6 +130,18 @@ _WHY = {
     "service": "the service-level choice for this model kind",
     "default": "the hardware affinity chose it",
 }
+
+
+def _kind_label(kind: str) -> str:
+    """The name of a model-kind group: the engine that serves it names the kind.
+
+    The label comes from the engine module, not from a table in the UI:
+    the kind is a property of the weight file, and the engine names it.
+    """
+    modules = engine_modules_for_kind(kind)
+    if not modules:
+        return kind.upper()
+    return modules[0].kind_label(kind)
 
 
 def _option_label(option: EngineOption) -> str:
@@ -186,7 +203,7 @@ def _persist_engine_choice(kind: str, key: str | None) -> None:
     """Persist the engine choice in the service's override sidecar."""
     values = dict(worker.read_service_overrides(SERVICE_NAME))
     values["service_engine_keys"] = dict(svc.service_engine_keys())
-    if kind == ModelKind.GGUF.value:
+    if kind in LEGACY_ENGINE_KINDS:
         values["llama_server_variant"] = "auto" if key is None else key
     worker.write_service_overrides(SERVICE_NAME, values)
 
@@ -223,7 +240,6 @@ with st.container(border=True):
     if not grouped:
         st.info("No engine option is enabled. Add one on the Binaries page.")
     for kind, kind_options in sorted(grouped.items()):
-        kind_name = _KIND_NAMES.get(kind, kind.upper())
         # Only the options that carry a selection key can be chosen: the
         # service-level choice names a key.
         selectable = [option for option in kind_options if option.key]
@@ -246,6 +262,18 @@ with st.container(border=True):
                 "the cascade decides until you choose another."
             )
 
+        legacy_active = kind in LEGACY_ENGINE_KINDS and svc.llama_server_variant is None
+        selection = select_engine_option(
+            model_kind=kind,
+            options=svc.engine_options(),
+            device=svc.effective_default_device,
+            override_key=None,
+            recipe_type=None,
+            service_keys=svc.service_engine_keys(),
+        )
+        option = selection.option
+        kind_name = _kind_label(kind)
+
         st.selectbox(
             f"Engine for {kind_name} models",
             labels,
@@ -259,7 +287,6 @@ with st.container(border=True):
             ),
         )
 
-        legacy_active = kind == ModelKind.GGUF.value and svc.llama_server_variant is None
         if legacy_active:
             st.info(
                 "Your own llama-server build serves these models (the legacy path). "
@@ -267,15 +294,6 @@ with st.container(border=True):
             )
             continue
 
-        selection = select_engine_option(
-            model_kind=kind,
-            options=svc.engine_options(),
-            device=svc.effective_default_device,
-            override_key=None,
-            recipe_type=None,
-            service_keys=svc.service_engine_keys(),
-        )
-        option = selection.option
         if option is None:
             st.warning(selection.error or f"No engine option serves {kind_name} models.")
             continue

@@ -252,6 +252,18 @@ def test_radiance_has_no_host_binary_deployment() -> None:
     assert module.resolve_identity(record, _FakeInstall(binary=Path("/opt/x"))) is None
 
 
+def test_the_engine_names_the_model_kind_it_serves() -> None:
+    """The UI asks the engine how to name the kind, not a table in the UI."""
+    assert engine_module("llama-server").kind_label("gguf") == "GGUF"
+    assert engine_module("radiance").kind_label("rad") == "radiance"
+
+
+def test_the_engine_names_the_container_path_of_the_model() -> None:
+    """The editor asks the engine where the model file sits in its container."""
+    assert engine_module("radiance").container_model_path("model.rad") == "/models/model.rad"
+    assert engine_module("llama-server").container_model_path("model.gguf") is None
+
+
 def test_the_agent_export_answers_the_exporter_questions() -> None:
     module = engine_module("llama-server")
     request = engine_base.EngineRenderRequest(

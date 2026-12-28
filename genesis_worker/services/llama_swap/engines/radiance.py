@@ -226,6 +226,14 @@ class RadianceEngine(EngineModule):
     # model's device pin does not apply.
     accepts_device_pin = False
 
+    def kind_label(self, model_kind: str) -> str:
+        """Radiance names its kind: the radiance weight container."""
+        return "radiance"
+
+    def container_model_path(self, filename: str) -> str | None:
+        """The path the model file takes inside the radiance container."""
+        return container_model_path(filename)
+
     def resolve_identity(
         self,
         record: InstallableRecord,
