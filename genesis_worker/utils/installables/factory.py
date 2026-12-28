@@ -42,9 +42,12 @@ def build_installable(
                 for pattern in record.tag_pattern.split(",")
                 if pattern.strip()
             ]
-            tag_filter = lambda tag: any(
-                fnmatch.fnmatchcase(tag.lower(), pattern) for pattern in patterns
-            )
+            # A pattern list that holds no pattern is no filter: the
+            # tags are offered, not filtered away to nothing.
+            if patterns:
+                tag_filter = lambda tag: any(
+                    fnmatch.fnmatchcase(tag.lower(), pattern) for pattern in patterns
+                )
         return DockerImageInstall(
             image_repo=record.image,
             image_tag=record.default_tag,

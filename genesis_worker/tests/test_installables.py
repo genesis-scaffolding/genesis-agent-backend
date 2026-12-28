@@ -322,6 +322,26 @@ def test_docker_image_install_lists_registry_tags(tmp_path: Path, monkeypatch) -
     assert [version.version for version in installable.available_versions()] == ["v2", "v1"]
 
 
+def test_docker_image_install_offers_the_tags_when_the_pattern_list_is_empty(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A tag pattern that names no pattern is no filter."""
+    from genesis_worker.utils.installables import docker_image
+
+    monkeypatch.setattr(
+        docker_image,
+        "list_image_tags",
+        lambda repo, *, auth_token=None: ["server", "server-cuda"],
+    )
+    dirs = InstallDirs(tmp_path / "data", tmp_path / "cache", tmp_path / "state")
+    installable = build_installable(_docker_record(tag_pattern=","), dirs)
+    assert isinstance(installable, DockerImageInstall)
+    assert [version.version for version in installable.available_versions()] == [
+        "server",
+        "server-cuda",
+    ]
+
+
 def test_docker_image_install_accepts_a_comma_separated_tag_pattern(
     tmp_path: Path, monkeypatch
 ) -> None:
