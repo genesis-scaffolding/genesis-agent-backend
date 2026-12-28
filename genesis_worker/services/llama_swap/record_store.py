@@ -19,6 +19,7 @@ from ...utils.installables import (
     merge_records,
     parse_installable_record,
 )
+from .engines.selection import KNOWN_BACKENDS
 
 _NO_DEPLOYMENT = {
     "github_release": "it has no host-binary deployment",
@@ -48,6 +49,9 @@ def validate_records(
     if len(primaries) > 1:
         raise ValueError("only one installable record can be primary")
     for record in merged:
+        if record.backend is not None and record.backend not in KNOWN_BACKENDS:
+            known = ", ".join(sorted(KNOWN_BACKENDS))
+            raise ValueError(f"unknown backend {record.backend!r}; known backends: {known}")
         if record.engine is None:
             continue
         if record.engine not in engine_types:

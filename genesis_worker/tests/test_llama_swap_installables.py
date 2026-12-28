@@ -349,6 +349,20 @@ def test_unknown_engine_type_is_rejected(tmp_path: Path) -> None:
         store.set_user([record])
 
 
+def test_an_unknown_backend_is_rejected(tmp_path: Path) -> None:
+    """A backend the affinity table does not know would never be eligible."""
+    store = _store(tmp_path)
+    record = GithubReleaseRecord(
+        name="tpu-engine",
+        engine="llama-server",
+        backend="tpu",
+        repo="owner/repo",
+        asset_pattern="*.tar.gz",
+    )
+    with pytest.raises(ValueError, match="unknown backend"):
+        store.set_user([record])
+
+
 def test_radiance_rejects_a_github_release_record(tmp_path: Path) -> None:
     store = _store(tmp_path)
     record = GithubReleaseRecord(

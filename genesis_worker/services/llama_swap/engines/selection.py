@@ -29,6 +29,10 @@ BACKEND_VENDORS: Mapping[str, tuple[str, ...]] = {
     "rocm": ("amd",),
 }
 
+# The backends the affinity table knows. An option naming another one
+# is affinity-ineligible for every device, so a record may not name it.
+KNOWN_BACKENDS: frozenset[str] = frozenset({*BACKEND_VENDORS, "cpu"})
+
 # Affinity tiers, best first. ``ANY`` means the host said nothing, so
 # every option ranks the same and the install state decides.
 _TIER_ANY = 0
@@ -240,6 +244,7 @@ def _vendor(device: ComputeDevice) -> str:
 
 __all__ = [
     "BACKEND_VENDORS",
+    "KNOWN_BACKENDS",
     "EngineSelection",
     "EngineSelectionError",
     "SelectionSource",
