@@ -4,10 +4,14 @@ Pure: values in, value out. No I/O, no globals, no service access.
 The decision order is the per-model override, then the recipe's engine
 tag, then the service-level choice for the model kind, then the
 automatic pick by hardware affinity.
+
+A choice the recipe's engine tag set aside is reported twice: as a
+Python warning and in the selection's own warnings.
 """
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -55,24 +59,20 @@ def select_engine_option(
     override_key: str | None,
     recipe_type: str | None,
     service_keys: Mapping[str, str],
+    recipe_name: str | None = None,
 ) -> EngineSelection:
     """The engine option that serves a model of this kind.
 
     ``override_key`` is the per-model choice, ``recipe_type`` the
-    recipe's engine tag, ``service_keys`` the service-level choice per
+    recipe's engine tag, ``recipe_name`` the recipe's name (the
+    warning names it), ``service_keys`` the service-level choice per
     model kind.
+
+    The recipe's engine tag narrows the candidates: a choice that names
+    an option of another engine is set aside, with a warning. The
+    recipe's engine wins.
     """
     candidates = [option for option in options if model_kind in option.model_kinds]
-
-    if override_key:
-        match = _by_key(candidates, override_key)
-        if match is None:
-            return EngineSelection(
-                None,
-                "override",
-                error=_override_error(override_key, candidates, options, model_kind),
-            )
-        return _explicit(match, "override", device)
 
     pool = candidates
     source: SelectionSource = "default"
@@ -86,11 +86,30 @@ def select_engine_option(
                 error=f"no {recipe_type} engine option serves {model_kind} models",
             )
 
+    set_aside: tuple[str, ...] = ()
+
+    if override_key:
+        match = _by_key(pool, override_key)
+        if match is not None:
+            return _explicit(match, "override", device)
+        if _by_key(candidates, override_key) is None:
+            return EngineSelection(
+                None,
+                "override",
+                error=_override_error(override_key, candidates, options, model_kind),
+            )
+        set_aside = (_set_aside(recipe_name, recipe_type, override_key, "per-model override"),)
+        warnings.warn(set_aside[0], stacklevel=2)
+
     service_key = service_keys.get(model_kind)
     if service_key:
         match = _by_key(pool, service_key)
         if match is not None:
-            return _explicit(match, "service", device)
+            return _explicit(match, "service", device, set_aside=set_aside)
+        if _by_key(candidates, service_key) is not None:
+            message = _set_aside(recipe_name, recipe_type, service_key, "service-level choice")
+            warnings.warn(message, stacklevel=2)
+            set_aside = (*set_aside, message)
 
     if not pool:
         return EngineSelection(
@@ -120,8 +139,9 @@ def select_engine_option(
             best,
             source,
             error=f"install {best.name} via the Binaries page",
+            warnings=set_aside,
         )
-    return EngineSelection(best, source)
+    return EngineSelection(best, source, warnings=set_aside)
 
 
 def _by_key(options: Sequence[EngineOption], key: str) -> EngineOption | None:
@@ -139,23 +159,38 @@ def _override_error(
     return f"unknown engine option {key!r}"
 
 
+def _set_aside(
+    recipe_name: str | None,
+    recipe_type: str | None,
+    choice: str,
+    kind: str,
+) -> str:
+    """The warning: the recipe's engine tag set the operator's choice aside."""
+    recipe = f"the recipe {recipe_name!r}" if recipe_name else "the recipe"
+    engine = f"the {recipe_type!r} engine" if recipe_type else "the recipe's engine"
+    return f"{recipe} targets {engine}, so the {kind} {choice!r} was set aside"
+
+
 def _explicit(
     option: EngineOption,
     source: SelectionSource,
     device: ComputeDevice | None,
+    set_aside: tuple[str, ...] = (),
 ) -> EngineSelection:
     """An explicit choice: honoured even when the hardware disagrees."""
-    warnings: tuple[str, ...] = ()
     if _affinity_tier(option, device) == _TIER_NONE:
-        warnings = (f"the {option.name} engine option does not match this host's accelerator",)
+        set_aside = (
+            *set_aside,
+            f"the {option.name} engine option does not match this host's accelerator",
+        )
     if option.identity is None:
         return EngineSelection(
             option,
             source,
             error=f"install {option.name} via the Binaries page",
-            warnings=warnings,
+            warnings=set_aside,
         )
-    return EngineSelection(option, source, warnings=warnings)
+    return EngineSelection(option, source, warnings=set_aside)
 
 
 def _affinity_tier(option: EngineOption, device: ComputeDevice | None) -> int:

@@ -739,23 +739,33 @@ def evaluate_recipe(
     The knob cascade is ``override > recipe > default recipe > service >
     computed``; the computed layer is the engine's own. The engine
     renders the command and answers what the pi exporter needs.
+
+    The engine module follows the selected option: the engine that runs
+    the model is the engine that renders it.
     """
     ovr = dict(overrides or {})
 
-    # --- the module that renders this model ---
-    module = _engine_module_for(recipe, files.model_kind)
-
     # --- the device: the hardware cascade (core-level, ADR-039) ---
-    if module.accepts_device_pin:
-        device, device_source = _resolve_device(ovr, recipe, default_recipe, options)
-    else:
-        device, device_source = None, FieldSource.COMPUTED
+    device, device_source = _resolve_device(ovr, recipe, default_recipe, options)
     reasoning_effort, effort_source = _resolve_reasoning_effort(ovr, recipe, default_recipe)
 
     # --- the engine option that serves this model ---
     selection = _select_engine(files.model_kind, recipe, ovr, options, device)
+
+    # --- the module that renders this model: the selected option's engine ---
+    module = _module_for(selection, recipe, files.model_kind)
+
+    # An engine that does not take the device pin must not see it: the
+    # cascade's affinity check would drop the model.
+    if module is not None and not module.accepts_device_pin and device is not None:
+        device, device_source = None, FieldSource.COMPUTED
+        selection = _select_engine(files.model_kind, recipe, ovr, options, None)
+        module = _module_for(selection, recipe, files.model_kind)
+
     if selection.error:
         raise EngineSelectionError(selection.error)
+    if module is None:
+        raise EngineSelectionError(f"no engine module serves {files.model_kind} models")
     option = selection.option
     identity = option.identity if option is not None else None
 
@@ -849,19 +859,30 @@ def _select_engine(
         device=device,
         override_key=overrides.get(ENGINE_OVERRIDE_KEY),
         recipe_type=recipe_engine_type(recipe),
+        recipe_name=recipe.name,
         service_keys=options.service_engine_keys,
     )
 
 
-def _engine_module_for(recipe: Recipe, model_kind: ModelKind) -> EngineModule:
-    """The module that renders this model."""
+def _module_for(
+    selection: EngineSelection,
+    recipe: Recipe,
+    model_kind: ModelKind,
+) -> EngineModule | None:
+    """The module that renders this model: the selected option's engine.
+
+    The selected option is the source of truth: the engine that runs the
+    model is the engine that renders it. The legacy path (no engine
+    option serves the model) falls back to the recipe's engine tag,
+    else to the kind's only engine.
+    """
+    option = selection.option
+    if option is not None:
+        return engine_module(option.engine_type)
     engine_type = recipe_engine_type(recipe)
     if engine_type is not None:
         return engine_module(engine_type)
-    module = engine_module_for_kind(model_kind.value)
-    if module is None:
-        raise EngineSelectionError(f"no engine module serves {model_kind} models")
-    return module
+    return engine_module_for_kind(model_kind.value)
 
 
 def _legacy_option(

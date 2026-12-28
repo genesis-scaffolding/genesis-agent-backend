@@ -322,6 +322,13 @@ overrides_store = svc.list_overrides()
 for error in report.errors:
     st.error(f"Skipped `{error.entry_id}` ({error.name}): {error.message}")
 
+for entry_id, cfg in configs.items():
+    selection = cfg.engine_selection
+    if selection is None:
+        continue
+    for warning in selection.warnings:
+        st.warning(f"`{entry_id}` ({cfg.name}): {warning}")
+
 if not configs:
     st.error(
         "No models evaluated. The catalog + recipes produced no entries. "

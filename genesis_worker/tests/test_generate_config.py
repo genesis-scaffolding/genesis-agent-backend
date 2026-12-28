@@ -18,12 +18,18 @@ import yaml
 from genesis_worker.contracts.catalog import Catalog, ModelEntry, ModelPiece
 from genesis_worker.contracts.classify import classify
 from genesis_worker.contracts.host import GpuDevice
+from genesis_worker.services.llama_swap import engines
 from genesis_worker.services.llama_swap.engines.base import (
+    AgentModelInfo,
     Deployment,
+    EngineCommand,
     EngineIdentity,
+    EngineModule,
     EngineOption,
+    EngineRenderRequest,
     ModelKind,
 )
+from genesis_worker.services.llama_swap.engines.knobs import EngineKnobSpec
 from genesis_worker.services.llama_swap.engines.radiance import (
     CONTAINER_CONFIG_PATH,
 )
@@ -1804,6 +1810,116 @@ def test_the_config_of_a_single_file_model_is_byte_identical() -> None:
     text = yaml.safe_dump(payload, sort_keys=False, default_flow_style=False, width=10000)
 
     assert text == GOLDEN_CONFIG
+
+
+def _golden_untagged_recipes() -> Recipes:
+    """The same recipe, naming no engine: the engine that runs the model renders it."""
+    return Recipes(
+        default=Recipe(
+            name="default",
+            knobs={
+                "sampling": {"temp": 0.7, "top_p": 0.95},
+                "ctx_min": 131072,
+                "parallel": 1,
+            },
+            reasoning_effort=["none", "low", "high"],
+        ),
+        matchable=[],
+    )
+
+
+def test_the_config_of_an_untagged_single_file_model_is_byte_identical() -> None:
+    """The recipe names no engine: the engine the option runs is the engine that renders."""
+    entries = build_config(
+        _golden_catalog(),
+        _golden_untagged_recipes(),
+        options=_golden_options(),
+    )
+    payload = emit_payload(
+        entries,
+        root="/vault",
+        generated_at="2026-01-01T00:00:00+00:00",
+    )
+
+    text = yaml.safe_dump(payload, sort_keys=False, default_flow_style=False, width=10000)
+
+    assert text == GOLDEN_CONFIG
+
+
+# ---------------------------------------------------------------------------
+# Two engines for one kind: the engine that runs is the engine that renders
+# ---------------------------------------------------------------------------
+
+
+class _SecondEngine(EngineModule):
+    """A second engine for the gguf kind: the llamacpp2 hypothetical."""
+
+    engine_type = "llamacpp2"
+    model_kinds = ("gguf",)
+
+    def knob_spec(self) -> EngineKnobSpec:
+        return EngineKnobSpec()
+
+    def render(self, request: EngineRenderRequest) -> EngineCommand:
+        model = request.files.main if request.files is not None else None
+        return EngineCommand(cmd=f"llamacpp2 --model {model}")
+
+    def agent_export(self, request: EngineRenderRequest) -> AgentModelInfo:
+        return AgentModelInfo()
+
+
+@pytest.fixture
+def two_engines(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Register a second engine that serves the gguf kind."""
+    engines.engine_module("llama-server")  # the discovery before the patch
+    monkeypatch.setitem(engines._REGISTRY._modules, "llamacpp2", _SecondEngine())
+
+
+def _second_engine_option() -> EngineOption:
+    """The second engine's option: the artefact the cascade may pick."""
+    return EngineOption(
+        name="llamacpp2-cuda",
+        engine_type="llamacpp2",
+        key="llamacpp2-cuda",
+        backend="cuda",
+        model_kinds=("gguf",),
+        identity=EngineIdentity(
+            deployment=Deployment.CONTAINER, ref="ghcr.io/someone/llamacpp2:server-cuda"
+        ),
+        order=1,
+    )
+
+
+def test_the_untagged_recipe_survives_two_engines_for_one_kind(
+    two_engines: None, tmp_path: Path
+) -> None:
+    """The recipe names no engine: the kind's engines are two, and that is no error."""
+    options = BuildOptions(
+        repo_root=tmp_path,
+        engine_options=(_engine_option("/opt/llama-server"), _second_engine_option()),
+    )
+
+    config = _evaluate(_recipe(name="default"), options)
+
+    assert config.engine_type == "llama-server"
+
+
+def test_the_module_follows_the_selected_option(two_engines: None, tmp_path: Path) -> None:
+    """The engine that runs the model is the engine that renders it."""
+    options = BuildOptions(
+        repo_root=tmp_path,
+        engine_options=(_engine_option("/opt/llama-server"), _second_engine_option()),
+        service_engine_keys={"gguf": "llamacpp2-cuda"},
+    )
+
+    config = _evaluate(_recipe(name="default"), options)
+
+    selection = config.engine_selection
+    assert selection is not None
+    assert selection.option is not None
+    assert selection.option.engine_type == "llamacpp2"
+    assert config.engine_type == "llamacpp2"
+    assert config.cmd == "llamacpp2 --model /tmp/vault/test/foo/m.gguf"
 
 
 # ---------------------------------------------------------------------------

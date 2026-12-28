@@ -532,3 +532,36 @@ count. The family is the unit the whole pipeline speaks in:
 Two consequences the operator sees: the entry ids of sharded models change
 (one id per model instead of one per shard), and the pi export lists the
 model once. The single-file models are unchanged, byte for byte.
+
+**The design review of 2026-12-28 (the selected option is the source of truth).**
+
+The cascade picked the *module* from the recipe's engine tag and the
+*option* from the cascade. Two places chose the engine, and they could
+disagree: with two engines serving one kind, the module that rendered the
+model was not the module of the option that ran it — llama-server's module
+rendered llamacpp2's image with llama-server's flags — and a recipe that
+named no engine had no module at all when the kind had two engines, so
+every model falling through to the bundled `default` recipe was dropped
+from `config.yaml`.
+
+Two rules now hold, and they close the gap between the engine that runs a
+model and the engine that renders it:
+
+- **The module follows the selected option.** The generator asks the
+  registry for the module of `selection.option.engine_type`. The recipe's
+  engine tag is no longer the thing that selects the rendering module; it
+  stays the *match filter* (which recipes apply to a model) and the
+  *knob-validation target* (a tagged recipe's knobs are validated against
+  its engine's spec). The legacy path — no engine option serves the model
+  — falls back to the kind's engine, as before.
+- **The recipe's engine tag narrows the candidates before the per-model
+  override is looked up.** An override or a service-level choice that
+  names an option of another engine is set aside, and the recipe's engine
+  wins. The set-aside is reported: the warning names the recipe, the
+  engine tag it targets and the choice that was set aside. The
+  service-level choice was dropped silently before; under a second engine
+  for one kind that is the common case.
+
+The single-file, single-engine case is unchanged, byte for byte: with one
+engine per kind, the option's engine type is the recipe's tag (or the
+kind's only engine), so the same module renders the same command.

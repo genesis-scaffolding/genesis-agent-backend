@@ -59,8 +59,17 @@ RADIANCE = _option(
     model_kinds=("rad",),
     order=3,
 )
+# A second engine for the gguf kind: the llamacpp2 hypothetical.
+LLAMACPP2 = _option(
+    "llamacpp2-cuda",
+    "llamacpp2-cuda",
+    "cuda",
+    engine_type="llamacpp2",
+    order=4,
+)
 
 ALL_OPTIONS = (CUDA, CPU_OPTION, VULKAN, RADIANCE)
+TWO_ENGINES = (CUDA, LLAMACPP2)
 
 
 def _select(
@@ -70,6 +79,7 @@ def _select(
     device=None,
     override_key: str | None = None,
     recipe_type: str | None = None,
+    recipe_name: str | None = None,
     service_keys: dict[str, str] | None = None,
 ) -> EngineSelection:
     return select_engine_option(
@@ -78,6 +88,7 @@ def _select(
         device=device,
         override_key=override_key,
         recipe_type=recipe_type,
+        recipe_name=recipe_name,
         service_keys=service_keys or {},
     )
 
@@ -130,6 +141,66 @@ def test_the_service_key_picks_among_the_recipe_narrowed_candidates() -> None:
     )
     assert selection.option == CUDA
     assert selection.source == "recipe"
+
+
+def test_the_service_key_set_aside_by_the_recipe_warns() -> None:
+    """The recipe's engine tag wins over the operator's per-kind choice, and says so."""
+    with pytest.warns(UserWarning) as record:
+        selection = _select(
+            device=NVIDIA,
+            options=TWO_ENGINES,
+            recipe_type="llama-server",
+            recipe_name="qwen4-35b",
+            service_keys={"gguf": "llamacpp2-cuda"},
+        )
+
+    assert selection.option == CUDA
+    assert selection.source == "recipe"
+    assert selection.error is None
+    assert selection.warnings
+    message = selection.warnings[0]
+    assert "qwen4-35b" in message
+    assert "llama-server" in message
+    assert "llamacpp2-cuda" in message
+    assert "set aside" in message
+    assert any("qwen4-35b" in str(item.message) for item in record)
+
+
+def test_the_per_model_override_set_aside_by_the_recipe_warns() -> None:
+    """The recipe's engine tag wins over the per-model override, and says so."""
+    with pytest.warns(UserWarning):
+        selection = _select(
+            device=NVIDIA,
+            options=TWO_ENGINES,
+            override_key="llamacpp2-cuda",
+            recipe_type="llama-server",
+            recipe_name="qwen4-35b",
+        )
+
+    assert selection.option == CUDA
+    assert selection.source == "recipe"
+    assert selection.error is None
+    assert selection.warnings
+    message = selection.warnings[0]
+    assert "qwen4-35b" in message
+    assert "llama-server" in message
+    assert "llamacpp2-cuda" in message
+    assert "set aside" in message
+
+
+def test_an_override_of_the_recipe_engine_is_honoured() -> None:
+    """An override naming an option of the recipe's own engine still wins."""
+    selection = _select(
+        device=NVIDIA,
+        options=TWO_ENGINES,
+        override_key="cuda",
+        recipe_type="llama-server",
+        recipe_name="qwen4-35b",
+    )
+
+    assert selection.option == CUDA
+    assert selection.source == "override"
+    assert selection.warnings == ()
 
 
 def test_the_recipe_narrows_the_candidates_to_its_engine_type() -> None:
