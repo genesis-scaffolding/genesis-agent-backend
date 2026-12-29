@@ -13,6 +13,7 @@ from genesis_worker.contracts import (
     AcquireView,
     InstallInProgressError,
     InstallState,
+    ModelEntry,
     ServiceCapabilities,
     ServiceCapabilityError,
     ServiceInstall,
@@ -238,6 +239,103 @@ def test_facade_catalog_persists_across_instances(tmp_path: Path, monkeypatch) -
     loaded = w2.catalog()
     assert loaded.generated_at == first.generated_at
     assert loaded.content_hash == first.content_hash
+
+
+def _write_persisted_catalog(state_dir: Path, entries: list) -> None:
+    from genesis_worker.contracts import Catalog
+    from genesis_worker.utils.catalog_io import save_catalog
+    from genesis_worker.utils.catalog_utils import compute_content_hash
+
+    save_catalog(
+        state_dir / "catalog.json",
+        Catalog(
+            root=str(state_dir),
+            generated_at="2026-01-01T00:00:00+00:00",
+            content_hash=compute_content_hash(entries),
+            entries=entries,
+        ),
+    )
+
+
+def _entry(name: str) -> ModelEntry:
+    from genesis_worker.contracts import ModelPiece
+
+    return ModelEntry(
+        name=name,
+        source="huggingface",
+        pieces=[
+            ModelPiece(role="main", filename="model.gguf", path=Path("/x/model.gguf"), bytes=7)
+        ],
+        total_bytes=7,
+        directory="/x",
+    )
+
+
+def test_catalog_picks_up_rewritten_persisted_file(tmp_path: Path) -> None:
+    """A rewrite of catalog.json by another process is picked up on the
+    next catalog() call, without a restart or explicit rescan."""
+    from genesis_worker import GenesisWorker as _GW
+    from genesis_worker.settings import PathsSettings, Settings
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    _write_persisted_catalog(state_dir, [_entry("org/first")])
+    w = _GW(settings=Settings(paths=PathsSettings(state_dir=state_dir)))
+    assert [e.name for e in w.catalog().entries] == ["org/first"]
+    # Simulate a UI rescan writing the file directly.
+    _write_persisted_catalog(state_dir, [_entry("org/second")])
+    assert [e.name for e in w.catalog().entries] == ["org/second"]
+
+
+def test_catalog_keeps_cache_when_file_unchanged(tmp_path: Path, monkeypatch) -> None:
+    """An unchanged file does not trigger a reload."""
+    from genesis_worker import GenesisWorker as _GW
+    from genesis_worker.settings import PathsSettings, Settings
+    from genesis_worker.utils import catalog_io
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    _write_persisted_catalog(state_dir, [_entry("org/first")])
+    w = _GW(settings=Settings(paths=PathsSettings(state_dir=state_dir)))
+    first = w.catalog()
+    calls: list[Path] = []
+    real_load = catalog_io.load_catalog
+    monkeypatch.setattr(catalog_io, "load_catalog", lambda p: (calls.append(p), real_load(p))[1])
+    assert w.catalog() is first
+    assert calls == []
+
+
+def test_catalog_falls_back_to_cache_on_corrupt_file(tmp_path: Path) -> None:
+    """A corrupt file keeps the warm cache; a later valid rewrite is picked up."""
+    from genesis_worker import GenesisWorker as _GW
+    from genesis_worker.settings import PathsSettings, Settings
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    _write_persisted_catalog(state_dir, [_entry("org/first")])
+    w = _GW(settings=Settings(paths=PathsSettings(state_dir=state_dir)))
+    assert [e.name for e in w.catalog().entries] == ["org/first"]
+    (state_dir / "catalog.json").write_text("{not json")
+    assert [e.name for e in w.catalog().entries] == ["org/first"]
+    _write_persisted_catalog(state_dir, [_entry("org/second")])
+    assert [e.name for e in w.catalog().entries] == ["org/second"]
+
+
+def test_rescan_catalog_refreshes_mtime(tmp_path: Path, monkeypatch) -> None:
+    """After rescan_catalog(), catalog() does not reload from disk."""
+    from genesis_worker import GenesisWorker as _GW
+    from genesis_worker.settings import PathsSettings, Settings
+    from genesis_worker.utils import catalog_io
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    w = _GW(settings=Settings(paths=PathsSettings(state_dir=state_dir)))
+    rescanned = w.rescan_catalog()
+    calls: list[Path] = []
+    real_load = catalog_io.load_catalog
+    monkeypatch.setattr(catalog_io, "load_catalog", lambda p: (calls.append(p), real_load(p))[1])
+    assert w.catalog() is rescanned
+    assert calls == []
 
 
 def test_delete_model_removes_entry_and_directory(tmp_path: Path) -> None:

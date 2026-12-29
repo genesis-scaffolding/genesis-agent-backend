@@ -594,6 +594,43 @@ def test_catalog_roundtrip_with_one_model(client: TestClient, tmp_path: Path) ->
     assert r2.json()["name"] == "acme/demo"
 
 
+def test_catalog_picks_up_rewritten_file_without_restart(
+    client: TestClient, tmp_path: Path
+) -> None:
+    """Rewriting the persisted catalog.json between GETs is reflected in
+    the second response from the same TestClient — no process restart."""
+    from genesis_worker.contracts import Catalog, ModelEntry, ModelPiece
+    from genesis_worker.utils.catalog_io import save_catalog
+    from genesis_worker.utils.catalog_utils import compute_content_hash
+
+    r1 = client.get("/v1/catalog")
+    assert r1.status_code == 200
+    assert r1.json()["entries"] == []
+
+    entry = ModelEntry(
+        name="org/repo",
+        source="huggingface",
+        pieces=[
+            ModelPiece(role="main", filename="model.gguf", path=tmp_path / "model.gguf", bytes=7)
+        ],
+        total_bytes=7,
+        directory=str(tmp_path),
+    )
+    save_catalog(
+        tmp_path / "state" / "catalog.json",
+        Catalog(
+            root=str(tmp_path),
+            generated_at="2026-01-01T00:00:00+00:00",
+            content_hash=compute_content_hash([entry]),
+            entries=[entry],
+        ),
+    )
+
+    r2 = client.get("/v1/catalog")
+    assert r2.status_code == 200
+    assert [e["name"] for e in r2.json()["entries"]] == ["org/repo"]
+
+
 # --- /v1/sessions ------------------------------------------------------------
 
 
