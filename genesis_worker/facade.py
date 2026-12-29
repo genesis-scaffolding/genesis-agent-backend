@@ -93,8 +93,11 @@ class GenesisWorker:
         )
 
         # Cached catalog. ``catalog()`` returns the most recent rescan;
-        # ``rescan_catalog()`` always re-walks.
+        # ``rescan_catalog()`` always re-walks. The persisted file's
+        # ``st_mtime_ns`` is tracked alongside so a rewrite by another
+        # process (e.g. the UI's rescan) is picked up without a restart.
         self._catalog_cache: Catalog | None = None
+        self._catalog_cache_mtime: int | None = None
 
         # Active acquire sessions, keyed by an opaque id. Pages and CLIs
         # call ``start_acquire`` and store the returned session object;
@@ -234,6 +237,7 @@ class GenesisWorker:
         self._service_registry = new_services
         self._catalog_service = new_catalog_service
         self._catalog_cache = None
+        self._catalog_cache_mtime = None
         # The backup job manager points at the state dir — it moves with
         # it (ADR-050).
         self._backup_jobs = BackupJobManager(new_settings.paths.state_dir)
@@ -363,12 +367,23 @@ class GenesisWorker:
     def rescan_catalog(self) -> Catalog:
         """Re-walk the vault and return the unified catalog. Updates the cache."""
         self._catalog_cache = self._catalog_service.rescan()
+        self._catalog_cache_mtime = self._catalog_file_mtime()
         return self._catalog_cache
+
+    def _catalog_file_mtime(self) -> int | None:
+        """``st_mtime_ns`` of the persisted catalog file, or ``None`` when absent."""
+        try:
+            return (self._settings.paths.state_dir / "catalog.json").stat().st_mtime_ns
+        except OSError:
+            return None
 
     def catalog(self) -> Catalog:
         """Return the most recently scanned catalog, scanning on first call.
 
-        Use :meth:`rescan_catalog` to force a fresh walk.
+        When the cache is warm, the persisted file's mtime is re-validated:
+        a rewrite by another process reloads the cache. A failed reload
+        (mid-write, corrupt, deleted) keeps the existing cache. Use
+        :meth:`rescan_catalog` to force a fresh walk.
         """
         if self._catalog_cache is None:
             # Try the persisted file first; fall back to a fresh rescan.
@@ -379,6 +394,18 @@ class GenesisWorker:
                 self._catalog_cache = loaded
             else:
                 self._catalog_cache = self._catalog_service.rescan()
+            self._catalog_cache_mtime = self._catalog_file_mtime()
+            return self._catalog_cache
+        mtime = self._catalog_file_mtime()
+        if mtime is not None and mtime != self._catalog_cache_mtime:
+            from .utils.catalog_io import load_catalog
+
+            loaded = load_catalog(self._settings.paths.state_dir / "catalog.json")
+            if loaded is not None:
+                self._catalog_cache = loaded
+                self._catalog_cache_mtime = mtime
+            # On failure, keep the cache and the recorded mtime so the
+            # next call retries the reload.
         return self._catalog_cache
 
     def delete_model(self, source: str, name: str) -> None:
@@ -403,6 +430,7 @@ class GenesisWorker:
 
         catalog.entries.remove(entry)
         save_catalog(self._settings.paths.state_dir / "catalog.json", catalog)
+        self._catalog_cache_mtime = self._catalog_file_mtime()
 
     # --- Source / service inspection (for UI / CLI listings) ---------------
 
