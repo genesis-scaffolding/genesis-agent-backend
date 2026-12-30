@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import sys
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -21,15 +20,10 @@ from ...contracts import (
     AcquireView,
 )
 from ...utils.background_session import BackgroundSession, _Canceled
+from ...utils.shards import SHARD_RE
 
 GGUF_EXT = ".gguf"
 RAD_EXT = ".rad"
-
-# Mirror bin/hf-model.py: sharded GGUF naming pattern.
-SHARD_RE = re.compile(
-    r"^(?P<base>.+)-(?P<number>\d{5})-of-(?P<count>\d{5})(?P<ext>\.gguf)$",
-    re.IGNORECASE,
-)
 
 # Role classification: same markers bin/hf-model.py used.
 AUX_MARKERS = (
@@ -184,7 +178,7 @@ def group_files(files: list[_RemoteFile]) -> list[AcquireFileGroup]:
     grouped: dict[str, list[_RemoteFile]] = {}
     for item in files:
         match = SHARD_RE.match(item.path)
-        key = match.group("base") + match.group("ext") if match else item.path
+        key = f"{match.group('prefix')}{Path(item.path).suffix}" if match else item.path
         grouped.setdefault(key, []).append(item)
 
     groups: list[AcquireFileGroup] = []

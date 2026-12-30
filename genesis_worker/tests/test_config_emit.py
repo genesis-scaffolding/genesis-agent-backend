@@ -9,10 +9,18 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 import yaml
 
 from genesis_worker.contracts.catalog import Catalog, ModelEntry, ModelPiece
+from genesis_worker.services.llama_swap.engines.base import (
+    Deployment,
+    EngineIdentity,
+    EngineOption,
+)
 from genesis_worker.services.llama_swap.generate_config import (
+    LINKS_KEY,
+    SIDECAR_KEY,
     BuildOptions,
     build_config,
     emit_payload,
@@ -20,7 +28,6 @@ from genesis_worker.services.llama_swap.generate_config import (
     short_source_label,
     write_config,
 )
-from genesis_worker.services.llama_swap.radiance import RadianceSettings
 from genesis_worker.services.llama_swap.recipes import Recipe, Recipes
 
 
@@ -150,11 +157,12 @@ def _radiance_catalog() -> Catalog:
 def _radiance_entries(tmp_path: Path) -> list[tuple[str, dict]]:
     options = BuildOptions(
         repo_root=tmp_path,
-        radiance=RadianceSettings(
-            image_ref="stilldeadcode/radiance:latest",
-            group_gids=(("render", "992"), ("video", "44")),
-            config_dir=tmp_path / "radiance",
-        ),
+        engine_extra={
+            "radiance": {
+                "image_ref": "stilldeadcode/radiance:latest",
+                "config_dir": tmp_path / "radiance",
+            }
+        },
     )
     recipes = Recipes(
         default=Recipe(name="default"),
@@ -216,7 +224,9 @@ def test_write_config_reports_a_change_when_only_the_radiance_file_changed(
 
     changed = [(entry_id, dict(data)) for entry_id, data in entries]
     sidecar = tmp_path / "radiance" / "qwen3-8-27b-mxfp4.yaml"
-    changed[0][1]["_radiance_config"] = sidecar.read_text() + "\n# changed\n"
+    sidecars = [dict(item) for item in changed[0][1][SIDECAR_KEY]]
+    sidecars[0]["content"] = sidecar.read_text() + "\n# changed\n"
+    changed[0][1][SIDECAR_KEY] = sidecars
 
     assert write_config(out, changed, root="/tmp", generated_at="x") is True
     assert sidecar.read_text().endswith("# changed\n")
@@ -229,12 +239,13 @@ def test_rad_entry_hash_moves_when_the_knobs_change(tmp_path: Path) -> None:
 
     options = BuildOptions(
         repo_root=tmp_path,
-        radiance=RadianceSettings(
-            image_ref="stilldeadcode/radiance:latest",
-            group_gids=(("render", "992"), ("video", "44")),
-            config_dir=tmp_path / "radiance",
-            max_model_len=65536,
-        ),
+        engine_knobs={"radiance": {"max_model_len": 65536}},
+        engine_extra={
+            "radiance": {
+                "image_ref": "stilldeadcode/radiance:latest",
+                "config_dir": tmp_path / "radiance",
+            }
+        },
     )
     recipes = Recipes(
         default=Recipe(name="default"),
@@ -342,3 +353,152 @@ def test_config_yaml_identical_with_and_without_reasoning_effort(tmp_path: Path)
     assert _emit_one(tmp_path, reasoning_effort=None) == _emit_one(
         tmp_path, reasoning_effort=["none", "low", "high", "xhigh"]
     )
+
+
+# ---------------------------------------------------------------------------
+# The model links: a split family is loaded from a directory of links
+# ---------------------------------------------------------------------------
+
+SHARD_1 = "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+SHARD_2 = "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"
+ENTRY_ID = "qwen4-35b-a3b-ud-q4-k-m"
+
+
+def _sharded_catalog() -> Catalog:
+    return Catalog(
+        root="/tmp/vault",
+        generated_at="2026-01-01T00:00:00+00:00",
+        content_hash="x",
+        entries=[
+            ModelEntry(
+                name="unsloth/Qwen4-35B-A3B-GGUF",
+                source="huggingface",
+                pieces=[
+                    ModelPiece(
+                        role="main",
+                        filename=f"UD-Q4_K_M/{SHARD_1}",
+                        path=Path("/tmp/vault/blobs/e726deb2"),
+                        bytes=1_000,
+                    ),
+                    ModelPiece(
+                        role="main",
+                        filename=f"UD-Q4_K_M/{SHARD_2}",
+                        path=Path("/tmp/vault/blobs/419b9385"),
+                        bytes=1_000,
+                    ),
+                ],
+                total_bytes=2_000,
+                directory="/tmp/vault/models--unsloth--Qwen4-35B-A3B-GGUF",
+                notes=[],
+                extra={},
+            )
+        ],
+    )
+
+
+def _sharded_entries(tmp_path: Path) -> list[tuple[str, dict]]:
+    options = BuildOptions(
+        repo_root=tmp_path,
+        model_dir=tmp_path / "models",
+        engine_options=(
+            EngineOption(
+                name="llama-server-cuda",
+                engine_type="llama-server",
+                key="cuda",
+                backend="cuda",
+                model_kinds=("gguf",),
+                identity=EngineIdentity(deployment=Deployment.BINARY, ref="/opt/llama-server"),
+            ),
+        ),
+    )
+    return build_config(
+        _sharded_catalog(),
+        Recipes(default=Recipe(name="default"), matchable=[]),
+        options=options,
+    )
+
+
+def test_a_split_family_is_one_entry(tmp_path: Path) -> None:
+    entries = _sharded_entries(tmp_path)
+    assert [entry_id for entry_id, _data in entries] == [ENTRY_ID]
+
+
+def test_the_entry_loads_the_first_shard_of_the_link_directory(tmp_path: Path) -> None:
+    entries = _sharded_entries(tmp_path)
+    payload = emit_payload(entries, root="/tmp", generated_at="x")
+    cmd = payload["models"][ENTRY_ID]["cmd"]
+    assert f"--model {tmp_path / 'models' / ENTRY_ID / SHARD_1}" in cmd
+
+
+def test_the_payload_hides_the_links(tmp_path: Path) -> None:
+    entries = _sharded_entries(tmp_path)
+    payload = emit_payload(entries, root="/tmp", generated_at="x")
+    assert LINKS_KEY not in payload["models"][ENTRY_ID]
+
+
+def test_write_config_writes_the_model_links(tmp_path: Path) -> None:
+    out = tmp_path / "config.yaml"
+    entries = _sharded_entries(tmp_path)
+
+    assert (
+        write_config(out, entries, root="/tmp", generated_at="x", model_dir=tmp_path / "models")
+        is True
+    )
+
+    link = tmp_path / "models" / ENTRY_ID / SHARD_1
+    assert link.is_symlink()
+    assert link.resolve() == Path("/tmp/vault/blobs/e726deb2")
+    assert (tmp_path / "models" / ENTRY_ID / SHARD_2).is_symlink()
+
+
+def test_write_config_leaves_a_correct_link_alone(tmp_path: Path) -> None:
+    out = tmp_path / "config.yaml"
+    entries = _sharded_entries(tmp_path)
+    write_config(out, entries, root="/tmp", generated_at="x", model_dir=tmp_path / "models")
+    link = tmp_path / "models" / ENTRY_ID / SHARD_1
+    inode = link.lstat().st_ino
+
+    write_config(out, entries, root="/tmp", generated_at="x", model_dir=tmp_path / "models")
+
+    assert link.lstat().st_ino == inode
+
+
+def test_write_config_replaces_a_link_that_points_elsewhere(tmp_path: Path) -> None:
+    out = tmp_path / "config.yaml"
+    entries = _sharded_entries(tmp_path)
+    link = tmp_path / "models" / ENTRY_ID / SHARD_1
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to("/tmp/vault/blobs/stale")
+
+    write_config(out, entries, root="/tmp", generated_at="x", model_dir=tmp_path / "models")
+
+    assert link.resolve() == Path("/tmp/vault/blobs/e726deb2")
+
+
+def test_write_config_prunes_the_link_directories_of_models_that_are_gone(
+    tmp_path: Path,
+) -> None:
+    out = tmp_path / "config.yaml"
+    entries = _sharded_entries(tmp_path)
+    stale = tmp_path / "models" / "gone"
+    stale.mkdir(parents=True)
+
+    write_config(out, entries, root="/tmp", generated_at="x", model_dir=tmp_path / "models")
+
+    assert not stale.exists()
+    assert (tmp_path / "models" / ENTRY_ID).is_dir()
+
+
+def test_write_config_leaves_a_directory_that_is_not_a_link_directory(tmp_path: Path) -> None:
+    """A directory with real files in it is the operator's own."""
+    out = tmp_path / "config.yaml"
+    entries = _sharded_entries(tmp_path)
+    mine = tmp_path / "models" / "mine"
+    mine.mkdir(parents=True)
+    (mine / "model.gguf").write_text("weights")
+
+    with pytest.warns(UserWarning):
+        write_config(out, entries, root="/tmp", generated_at="x", model_dir=tmp_path / "models")
+
+    assert (mine / "model.gguf").is_file()
+    assert (tmp_path / "models" / ENTRY_ID).is_dir()

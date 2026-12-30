@@ -3,10 +3,15 @@
 Loaded from two sources, in order: the bundled ``data/recipes.yaml`` and an
 optional user overlay beside the generated config. Each recipe carries its
 ``source`` (which file it came from) so provenance rides the resolver.
+
+A recipe names the engine type it configures and carries that engine's
+knobs. The payload is engine-agnostic: the core never names a knob, the
+engine's own spec validates it.
 """
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,31 +20,16 @@ import yaml
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from ...contracts.host import ComputeDevice
-from .engines import Engine
-from .radiance import KvCacheDtype
+from .engines import engine_types_for_kind, known_engine_types
+from .engines.base import ModelKind
 
 BUNDLED_RECIPES_PATH = Path(__file__).parent / "data" / "recipes.yaml"
 
-
-def _represent_engine(dumper, data):
-    return dumper.represent_str(data.value)
-
-
-# Recipe.model_dump() keeps Engine instances, which SafeDumper cannot represent.
-yaml.add_representer(Engine, _represent_engine, Dumper=yaml.SafeDumper)
-
-
-class RadianceRecipe(BaseModel):
-    """Tuning profile for a radiance model family."""
-
-    tp: int | None = Field(default=None, ge=1)
-    max_model_len: int | None = Field(default=None, ge=0)
-    max_num_seqs: int | None = Field(default=None, ge=1)
-    kv_cache_dtype: KvCacheDtype | None = None
-    gpu_headroom_mib: int | None = Field(default=None, ge=0)
-    # Radiance settings this plugin does not model, as the YAML keys of the
-    # model's entry.
-    extra_config: dict[str, Any] = Field(default_factory=dict)
+# The engine tags the pre-registry recipes used. A recipe that still
+# carries one is migrated on load.
+_LEGACY_ENGINE_TAGS: dict[str, str] = {
+    "llama_server": "llama-server",
+}
 
 
 class RecipesStore:
@@ -116,25 +106,17 @@ class RecipesOverlayStore:
 
 
 class Recipe(BaseModel):
-    """One recipe entry, plus the recipe's name as a field."""
+    """One recipe entry: the engine type it configures and its knobs."""
 
     name: str
     source: str = "bundled"  # "bundled" | "override" — set at load/merge time
     match: str | None = None
-    engine: Engine | None = None
-    binary: str | None = None
-    sampling: dict[str, Any] = Field(default_factory=dict)
-    chat_template_file: str | None = None
-    chat_template_kwargs: dict[str, Any] = Field(default_factory=dict)
-    parallel: int | None = None
-    spec: dict[str, Any] | None = None
-    extra_flags: list[str] = Field(default_factory=list)
-    kv_cache: str | None = None
-    mmproj_offload: bool | None = None
-    ctx_min: int | None = None
-    ctx_size: int | None = None
-    reasoning_budget: int | None = None
-    reasoning_budget_message: str | None = None
+    # The engine type this recipe configures. It gates which models the
+    # recipe applies to: the engine's module declares the model kinds it
+    # serves. ``None`` = the recipe applies to every kind.
+    engine: str | None = None
+    # The engine's knobs. The module validates them against its own spec.
+    knobs: dict[str, Any] = Field(default_factory=dict)
     # Accepted reasoning_effort values of the model's chat template (e.g.
     # [none, minimal, low, high, xhigh]). Engine-agnostic core metadata:
     # consumed by the pi export (thinkingLevelMap) only; llama-swap never
@@ -144,7 +126,6 @@ class Recipe(BaseModel):
     # service-level ``default_device`` (or the smart auto-pick).
     # ADR-039.
     device: ComputeDevice | None = None
-    radiance: RadianceRecipe | None = None
 
     @model_validator(mode="after")
     def _check_reasoning_effort(self) -> Recipe:
@@ -156,6 +137,18 @@ class Recipe(BaseModel):
         if len(set(lowered)) != len(lowered):
             raise ValueError("reasoning_effort must not contain duplicates")
         return self
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_engine_tag(cls, data: Any) -> Any:
+        """The pre-registry engine tags become engine types."""
+        if isinstance(data, dict):
+            engine = data.get("engine")
+            if isinstance(engine, str):
+                migrated = _LEGACY_ENGINE_TAGS.get(engine, engine)
+                if migrated != engine:
+                    data = {**data, "engine": migrated}
+        return data
 
 
 class Recipes(BaseModel):
@@ -181,26 +174,40 @@ class Recipes(BaseModel):
             body = dict(body or {})
             body.pop("source", None)  # source is stamped, never user-set
             r = Recipe(name=name, source=source, **body)
+            _check_engine_type(r)
             if r.match is None or not str(r.match).strip():
                 default = r
             else:
                 matchable.append(r)
         return cls(default=default, matchable=matchable)
 
-    def resolve(self, model_name: str, *, engine: Engine | None = None) -> ResolvedRecipes:
+    def resolve(
+        self,
+        model_name: str,
+        *,
+        model_kind: ModelKind | None = None,
+        preferred_engine: str | None = None,
+    ) -> ResolvedRecipes:
         """Return which recipes match this model and which keyword won.
 
-        When ``engine`` is supplied, recipes tagged for another engine are
-        excluded before the longest-match rule. Untagged recipes apply to
-        every engine. Omitting ``engine`` preserves the historical behaviour
-        of considering every recipe.
+        A recipe tagged with an engine type applies to the model kinds
+        that engine's module serves. Untagged recipes apply to every kind.
+        Omitting ``model_kind`` preserves the historical behaviour of
+        considering every recipe.
+
+        A family is served by one engine: recipes naming different
+        engines compete and one of them wins (see
+        :func:`_one_engine_per_family`). ``preferred_engine`` is the
+        engine the cascade would pick for this kind with no recipe
+        narrowing; it decides a tie between equally specific recipes.
         """
         base = model_name.split("/", 1)[-1] if "/" in model_name else model_name
         norm_model = _normalize(base)
+        allowed = engine_types_for_kind(model_kind.value) if model_kind is not None else None
 
         matched: list[tuple[Recipe, str]] = []
         for recipe in self.matchable:
-            if engine is not None and recipe.engine is not None and recipe.engine != engine:
+            if allowed is not None and recipe.engine is not None and recipe.engine not in allowed:
                 continue
             kw_field = (recipe.match or "").strip()
             if not kw_field:
@@ -211,9 +218,9 @@ class Recipes(BaseModel):
 
         if not matched:
             if self.default is None or (
-                engine is not None
+                allowed is not None
                 and self.default.engine is not None
-                and self.default.engine != engine
+                and self.default.engine not in allowed
             ):
                 return ResolvedRecipes(matched=[], winner_keyword="", winner_recipe=None)
             return ResolvedRecipes(
@@ -228,16 +235,109 @@ class Recipes(BaseModel):
         for kw in keywords:
             if not any(kw in kept_kw for kept_kw in kept):
                 kept.add(kw)
-        # winner_keyword is the longest kept; winner_recipe is the first
-        # recipe whose keyword equals the winner.
-        winner_kw = next(iter(kept))
-        winner_recipe = next(r for r, kw in matched if kw == winner_kw)
+
+        survivors = _one_engine_per_family(
+            [(r, kw) for r, kw in matched if kw in kept],
+            preferred_engine=preferred_engine,
+        )
+        # winner_keyword is the longest keyword among the survivors;
+        # winner_recipe is the first recipe whose keyword equals it.
+        winner_kw = max(kw for _, kw in survivors)
+        winner_recipe = next(r for r, kw in survivors if kw == winner_kw)
 
         return ResolvedRecipes(
-            matched=[r for r, kw in matched if kw in kept],
+            matched=[r for r, _ in survivors],
             winner_keyword=winner_kw,
             winner_recipe=winner_recipe,
         )
+
+
+def _one_engine_per_family(
+    pairs: list[tuple[Recipe, str]],
+    *,
+    preferred_engine: str | None,
+) -> list[tuple[Recipe, str]]:
+    """The recipes that serve one family: one engine's worth.
+
+    A family is one entry in the config, so it is served by one engine.
+    Recipes naming the same engine are siblings — different use-case
+    variants of one family on one engine — and all of them serve it.
+    Recipes naming different engines compete: the most specific match
+    wins, a recipe naming an engine beats one naming none, and a tie
+    goes to the engine the cascade would pick, then to the declaration
+    order.
+
+    The recipes that lose are set aside, with a warning.
+    """
+    groups: dict[str | None, list[tuple[Recipe, str]]] = {}
+    order: dict[str | None, int] = {}
+    for index, (recipe, kw) in enumerate(pairs):
+        groups.setdefault(recipe.engine, []).append((recipe, kw))
+        order.setdefault(recipe.engine, index)
+    if len(groups) <= 1:
+        return pairs
+
+    winner = min(
+        groups,
+        key=lambda engine: _group_rank(engine, groups[engine], order[engine], preferred_engine),
+    )
+    survivors = [pair for pair in pairs if pair[0].engine == winner]
+    dropped = [recipe for recipe, _ in pairs if recipe.engine != winner]
+    warnings.warn(
+        _set_aside(dropped, winner),
+        stacklevel=2,
+    )
+    return survivors
+
+
+def _group_rank(
+    engine: str | None,
+    items: list[tuple[Recipe, str]],
+    order: int,
+    preferred_engine: str | None,
+) -> tuple[int, int, int, int]:
+    """How a group of recipes ranks: the most specific match wins."""
+    longest = max(len(kw) for _, kw in items)
+    return (
+        -longest,
+        0 if engine is not None else 1,
+        0 if preferred_engine is not None and engine == preferred_engine else 1,
+        order,
+    )
+
+
+def _set_aside(dropped: list[Recipe], winner: str | None) -> str:
+    """The warning: the family's other engines were set aside."""
+    names = ", ".join(repr(recipe.name) for recipe in dropped)
+    one = len(dropped) == 1
+    subject = "the recipe" if one else "the recipes"
+    verb = "names" if one else "name"
+    aside = "it was set aside" if one else "they were set aside"
+    served = f"the {winner!r} engine" if winner is not None else "the engine the cascade picks"
+    return (
+        f"{subject} {names} {verb} another engine, so {aside}: "
+        f"the family is served by {served} (one entry per family)"
+    )
+
+
+def _check_engine_type(recipe: Recipe) -> None:
+    """The recipe's engine type must be one the registry knows."""
+    if recipe.engine is None:
+        return
+    if recipe.engine not in known_engine_types():
+        known = ", ".join(known_engine_types())
+        raise ValueError(
+            f"recipe {recipe.name!r} names the unknown engine type {recipe.engine!r}; "
+            f"known types: {known}"
+        )
+
+
+def recipe_engine_type(recipe: Recipe) -> str | None:
+    """The engine type a recipe names.
+
+    ``None`` when the recipe names no engine.
+    """
+    return recipe.engine
 
 
 def merge_recipes(base: Recipes, overlay: Recipes) -> Recipes:
@@ -312,7 +412,6 @@ def delete_recipe_from_overlay(path: Path, name: str) -> None:
 
 __all__ = [
     "BUNDLED_RECIPES_PATH",
-    "RadianceRecipe",
     "Recipe",
     "Recipes",
     "RecipesOverlayStore",
@@ -321,5 +420,6 @@ __all__ = [
     "delete_recipe_from_overlay",
     "load_overlay_recipes",
     "merge_recipes",
+    "recipe_engine_type",
     "save_recipe_to_overlay",
 ]

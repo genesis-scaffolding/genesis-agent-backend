@@ -7,6 +7,7 @@ from typing import Any
 import streamlit as st
 
 from genesis_worker.contracts import AcquireStateKind, AcquireView, InstallState
+from genesis_worker.services.llama_swap.engines import known_engine_types
 from genesis_worker.services.llama_swap.installables import (
     ensure_unique_installable_name,
     fork_slug,
@@ -44,9 +45,20 @@ _DIALOG_KEY = "binaries/installable-dialog"
 _KIND_GITHUB = "github_release"
 _KIND_DOCKER = "docker_image"
 
+# The engine type a record runs as. "(not an engine)" is the proxy: an
+# installable that is fetched and installed but is not an engine option.
+_NOT_AN_ENGINE = "(not an engine)"
+
 _KIND_HELP = (
     "Where the binaries come from: `github_release` installs a binary from the latest "
     "release of a GitHub repository, `docker_image` pulls a container image from a registry."
+)
+
+_ENGINE_HELP = (
+    "The engine this installable runs as. An installable with an engine type is an "
+    "engine option: the engine registry decides how it is run and the engine dropdown "
+    "on the Status page offers it. Choose '(not an engine)' for an installable that "
+    "is only installed, not run as an engine (the llama-swap proxy)."
 )
 
 _DOCKER_EXAMPLE = (
@@ -231,6 +243,7 @@ def _render_installable_form() -> None:
     image = ""
     tag_pattern = ""
     default_tag = "latest"
+    engine_choice = _NOT_AN_ENGINE
 
     with st.form(f"installable-form-{revision}"):
         name_key = f"installable-name-{revision}"
@@ -252,15 +265,33 @@ def _render_installable_form() -> None:
             "Optional — the Name is shown when this is empty.",
         )
 
+        variant_key = f"installable-variant-{revision}"
+        _set_default(variant_key, str(draft.get("variant", "") or ""))
+        variant = st.text_input(
+            "Variant key (optional)",
+            key=variant_key,
+            help="A short key for this build, e.g. `cuda`. It must be unique across "
+            "installables and selects the engine from the command line.",
+        )
+
+        engine_options = [*known_engine_types(), _NOT_AN_ENGINE]
+        draft_engine = str(draft.get("engine") or "")
+        engine_index = (
+            engine_options.index(draft_engine)
+            if draft_engine in engine_options
+            else engine_options.index(_NOT_AN_ENGINE)
+        )
+        engine_key = f"installable-engine-{revision}"
+        _set_default(engine_key, engine_options[engine_index])
+        engine_choice = st.selectbox(
+            "Engine type",
+            engine_options,
+            index=engine_index,
+            key=engine_key,
+            help=_ENGINE_HELP,
+        )
+
         if kind == _KIND_GITHUB:
-            variant_key = f"installable-variant-{revision}"
-            _set_default(variant_key, str(draft.get("variant", "") or ""))
-            variant = st.text_input(
-                "Variant key (optional)",
-                key=variant_key,
-                help="A short key for this build, e.g. `cuda`. It must be unique across "
-                "installables and selects the binary from the command line.",
-            )
             default_pattern = str(draft.get("asset_pattern", "") or "")
             if selected_asset is not None:
                 candidate_tag = candidate.tag if candidate is not None else ""
@@ -275,21 +306,6 @@ def _render_installable_form() -> None:
                 key=pattern_key,
                 help="Glob matched against the release asset names, ignoring case, e.g. "
                 "`llama-*-bin-ubuntu-x64.tar.gz`. Exactly one asset per release should match.",
-            )
-            backend_options = ["cuda", "vulkan", "rocm", "cpu"]
-            default_backend = str(draft.get("backend", "") or "")
-            if selected_asset is not None:
-                default_backend = guess_backend(selected_asset.name)
-            if default_backend not in backend_options:
-                default_backend = "cpu"
-            backend_key = f"installable-backend-{revision}"
-            _set_default(backend_key, default_backend)
-            backend = st.selectbox(
-                "Backend",
-                backend_options,
-                key=backend_key,
-                help="Which accelerator the binary needs — `cuda`, `vulkan`, `rocm` or "
-                "`cpu`. It is read from the asset name when you fetch a release.",
             )
         else:
             image_key = f"installable-image-{revision}"
@@ -306,7 +322,9 @@ def _render_installable_form() -> None:
                 "Tag pattern (glob, optional)",
                 key=tag_key,
                 help="Glob matched against the image tags in the registry, ignoring case, "
-                "e.g. `server-*`. Leave it empty to offer every tag.",
+                "e.g. `server-*`. Several globs can be listed, comma-separated — a tag "
+                "matching any of them is offered, e.g. `server,server-b[0-9]*`. "
+                "Leave it empty to offer every tag.",
             )
             default_tag_key = f"installable-default-tag-{revision}"
             _set_default(default_tag_key, str(draft.get("default_tag", "") or "latest"))
@@ -316,6 +334,22 @@ def _render_installable_form() -> None:
                 help="The tag pulled when no version is picked, e.g. `server-cuda`. "
                 "It should match the tag pattern.",
             )
+
+        backend_options = ["cuda", "vulkan", "rocm", "cpu"]
+        default_backend = str(draft.get("backend", "") or "")
+        if selected_asset is not None:
+            default_backend = guess_backend(selected_asset.name)
+        if default_backend not in backend_options:
+            default_backend = "cpu"
+        backend_key = f"installable-backend-{revision}"
+        _set_default(backend_key, default_backend)
+        backend = st.selectbox(
+            "Backend",
+            backend_options,
+            key=backend_key,
+            help="Which accelerator the build needs — `cuda`, `vulkan`, `rocm` or "
+            "`cpu`. It is read from the asset name when you fetch a release.",
+        )
 
         submitted = st.form_submit_button(
             "Edit" if editing else "Add",
@@ -364,7 +398,8 @@ def _render_installable_form() -> None:
         "label": label.strip() or None,
         "enabled": bool(draft.get("enabled", True)),
         "primary": bool(draft.get("primary", False)),
-        "variant": clean_variant if kind == _KIND_GITHUB else None,
+        "variant": clean_variant,
+        "engine": None if engine_choice == _NOT_AN_ENGINE else engine_choice,
     }
     lookup_warning: str | None = None
     try:
@@ -390,6 +425,7 @@ def _render_installable_form() -> None:
                 raise ValueError("Image is required")
             record = DockerImageRecord(
                 **common,
+                backend=backend,
                 image=image.strip(),
                 tag_pattern=tag_pattern.strip() or None,
                 default_tag=default_tag.strip() or "latest",
@@ -486,6 +522,7 @@ def _render_record_list() -> None:
                     )
                 )
                 st.write(f"Variant: `{record.variant or '—'}`")
+                st.write(f"Engine: `{record.engine or '—'}`")
                 st.write(f"Backend: `{record.backend or '—'}`")
                 st.write(f"State: **{state}**")
 

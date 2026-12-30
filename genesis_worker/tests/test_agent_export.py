@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from genesis_worker.contracts.catalog import Catalog, ModelEntry, ModelPiece
 from genesis_worker.services.llama_swap.export_pi_config import (
     DEFAULT_CONTEXT_WINDOW,
     FALLBACK_PROVIDER_NAME,
@@ -39,14 +40,14 @@ def _cfg(
     The fields exercised here are the ones the pi exporter reads.
     Everything else is left at sensible defaults.
     """
+    from genesis_worker.services.llama_swap.engines.base import AgentModelInfo
     from genesis_worker.services.llama_swap.generate_config import DetectedFileSet
 
+    kwargs = chat_template_kwargs or {}
     return EvaluatedConfig(
-        chat_template_kwargs=chat_template_kwargs if chat_template_kwargs is not None else {},  # type: ignore[arg-type]
         name=name or entry_id,
         entry_id=entry_id,
         matched_recipe=None,
-        binary="ignored",
         files=DetectedFileSet(
             main=Path("/tmp/m.gguf"),
             filename=f"{entry_id}.gguf",
@@ -55,18 +56,15 @@ def _cfg(
             is_mtp=False,
             weight_bytes=0,
         ),
-        kv_cache=None,
-        mmproj_offload=None,
-        spec=None,
-        ctx_min=ctx_min,
-        parallel=None,
-        reasoning_budget=None,
-        reasoning_budget_message=None,
-        chat_template_file=None,
-        sampling={},
+        knobs={},
         provenance={},
         cmd="",
-        ctx_size=ctx_size,
+        agent=AgentModelInfo(
+            context_window=ctx_size if ctx_size is not None else ctx_min,
+            has_vision=mmproj,
+            reasoning_vocabulary=tuple(reasoning_effort or ()),
+            thinking_disabled=kwargs.get("enable_thinking") is False,
+        ),
         reasoning_effort=reasoning_effort,
     )
 
@@ -410,3 +408,83 @@ def json_loads(path: Path) -> dict:
     import json
 
     return json.loads(path.read_text())
+
+
+# ---------------------------------------------------------------------------
+# A split family: one model in the export
+# ---------------------------------------------------------------------------
+
+SHARD_1 = "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+SHARD_2 = "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"
+
+
+def _sharded_entry(*filenames: str, projector: bool = False) -> ModelEntry:
+    pieces = [
+        ModelPiece(
+            role="main",
+            filename=filename,
+            path=Path(f"/tmp/vault/unsloth/{Path(filename).name}"),
+            bytes=1_000_000_000,
+        )
+        for filename in filenames
+    ]
+    if projector:
+        pieces.append(
+            ModelPiece(
+                role="mmproj",
+                filename="mmproj-BF16.gguf",
+                path=Path("/tmp/vault/unsloth/mmproj-BF16.gguf"),
+                bytes=1,
+            )
+        )
+    return ModelEntry(
+        name="unsloth/Qwen4-35B-A3B-GGUF",
+        source="huggingface",
+        pieces=pieces,
+        total_bytes=1_000_000_000 * len(pieces),
+        directory="/tmp/vault/unsloth",
+        notes=[],
+        extra={},
+    )
+
+
+def _export_of(entry: ModelEntry, tmp_path: Path) -> dict:
+    from genesis_worker.services.llama_swap.generate_config import BuildOptions, evaluate_all
+    from genesis_worker.services.llama_swap.recipes import Recipe, Recipes
+
+    catalog = Catalog(
+        root="/tmp/vault",
+        generated_at="2026-01-01T00:00:00+00:00",
+        content_hash="x",
+        entries=[entry],
+    )
+    configs = evaluate_all(
+        catalog,
+        Recipes(default=Recipe(name="default"), matchable=[]),
+        options=BuildOptions(repo_root=tmp_path),
+    )
+    return _provider(configs)
+
+
+def test_the_export_lists_one_model_for_a_sharded_family(tmp_path: Path) -> None:
+    inner = _export_of(_sharded_entry(SHARD_1, SHARD_2), tmp_path)
+
+    assert [model["id"] for model in inner["models"]] == ["qwen4-35b-a3b-ud-q4-k-m"]
+
+
+def test_the_projector_serves_every_family_of_the_entry(tmp_path: Path) -> None:
+    entry = _sharded_entry(
+        SHARD_1,
+        SHARD_2,
+        "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf",
+        "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf",
+        projector=True,
+    )
+
+    inner = _export_of(entry, tmp_path)
+
+    assert [model["id"] for model in inner["models"]] == [
+        "qwen4-35b-a3b-ud-q4-k-m",
+        "qwen4-35b-a3b-ud-q5-k-m",
+    ]
+    assert all(model["input"] == ["text", "image"] for model in inner["models"])

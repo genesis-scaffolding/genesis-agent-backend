@@ -143,6 +143,17 @@ Both require fixes; see `docs/ufw-docker-container-to-host.md` for full details.
   `sudo ./scripts/docker-host-fix.sh install` for persistence. Full writeup:
   `docs/ufw-docker-container-to-host.md`.
 
+### NVIDIA Container Toolkit
+
+The llama-server CUDA engine runs as a Docker container and needs the
+NVIDIA Container Toolkit to see the host's GPU. Without it the container
+starts and runs on the CPU: it does not fail, it silently degrades. The
+Status page warns when the CUDA option is selected and the host exposes
+no GPU to containers. The toolkit is installed by the node bootstrap
+(`genesis-infrastructure-toolkit`, `tasks/install_nvidia_container_toolkit.yml`);
+a host that was bootstrapped before the toolkit task existed needs it
+installed by hand.
+
 ## ADR structure and naming
 
 - Location: `docs/arch/adr-NNN-kebab-case-title.md`. NNN is sequential, zero-padded, never reused.

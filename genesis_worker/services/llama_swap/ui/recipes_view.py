@@ -6,11 +6,15 @@ expander per recipe.
 
 from __future__ import annotations
 
+from typing import Any
+
 import streamlit as st
 import yaml
 from pydantic import ValidationError
 
+from genesis_worker.services.llama_swap.engines import engine_module
 from genesis_worker.services.llama_swap.recipes import Recipe
+from genesis_worker.services.llama_swap.ui._knob_form import render_knob_form
 
 SERVICE_NAME = "llama_swap"
 
@@ -25,6 +29,32 @@ svc = worker.service(SERVICE_NAME)
 
 def _badge(source: str) -> str:
     return {"bundled": "bundled", "override": "override"}.get(source, "bundled")
+
+
+def _recipe_knob_delta(recipe: Recipe) -> dict[str, Any]:
+    """The knobs the operator changed in the recipe's knob form.
+
+    The form is generated from the engine's own knob spec, so it offers
+    the engine's vocabulary and nothing else. It returns the knobs that
+    differ from the recipe's own values, so an untouched widget changes
+    nothing.
+
+    A recipe that names no engine has no form: its knobs apply to
+    every engine that declares them and stay in the YAML body.
+    """
+    engine_type = recipe.engine
+    if engine_type is None:
+        return {}
+    spec = engine_module(engine_type).knob_spec()
+    delta = render_knob_form(
+        spec,
+        key_prefix=f"recipe-{recipe.name}",
+        current={},
+        effective=recipe.knobs,
+    )
+    # An untouched mapping widget reads back as an empty mapping. That is
+    # "not set", not a value — unless the recipe carried one.
+    return {name: value for name, value in delta.items() if value != {} or name in recipe.knobs}
 
 
 # ---------------------------------------------------------------------------
@@ -49,29 +79,32 @@ with st.container(border=True):
     st.subheader("Add new recipe")
     st.caption(
         "Create a recipe override. The overlay replaces bundled recipes wholesale per name. "
-        "Use `match` for family detection; omit for default recipe. Sampling dict replaces default entirely."
+        "Use `match` for family detection; omit for default recipe. The engine's knobs go "
+        "under `knobs:`."
     )
     new_name = st.text_input("Recipe name", key="new-recipe-name")
     template = (
         'match: ""\n'
-        "binary: null\n"
-        "sampling:\n"
-        "  temp: 0.8\n"
-        "  top_p: 0.95\n"
-        "  top_k: 40\n"
-        "  min_p: 0.0\n"
-        "  presence_penalty: 0.0\n"
-        "  repeat_penalty: 1.0\n"
-        "chat_template_file: null\n"
-        "chat_template_kwargs: {}\n"
-        "parallel: null\n"
-        "spec: null\n"
-        "kv_cache: null\n"
-        "mmproj_offload: false\n"
-        "ctx_min: null\n"
-        "ctx_size: null\n"
-        "reasoning_budget: 0\n"
-        'reasoning_budget_message: ""\n'
+        "engine: llama-server\n"
+        "knobs:\n"
+        "  binary: null\n"
+        "  sampling:\n"
+        "    temp: 0.8\n"
+        "    top_p: 0.95\n"
+        "    top_k: 40\n"
+        "    min_p: 0.0\n"
+        "    presence_penalty: 0.0\n"
+        "    repeat_penalty: 1.0\n"
+        "  chat_template_file: null\n"
+        "  chat_template_kwargs: {}\n"
+        "  parallel: null\n"
+        "  spec: null\n"
+        "  kv_cache: null\n"
+        "  mmproj_offload: false\n"
+        "  ctx_min: null\n"
+        "  ctx_size: null\n"
+        "  reasoning_budget: 0\n"
+        '  reasoning_budget_message: ""\n'
     )
     new_yaml = st.text_area(
         "Recipe YAML body",
@@ -124,6 +157,17 @@ with st.container(border=True):
                     key=f"edit-{recipe.name}",
                     height=240,
                 )
+                knob_delta = _recipe_knob_delta(recipe)
+                if recipe.engine is None:
+                    st.info(
+                        "This recipe names no engine type, so its knobs apply to every "
+                        "engine that declares them. Edit them in the YAML body."
+                    )
+                else:
+                    st.caption(
+                        f"The {recipe.engine} knobs, in the engine's own vocabulary. "
+                        "Where the form and the YAML body disagree, the form wins."
+                    )
                 col1, col2 = st.columns(2)
                 with col1:
                     if st.button("Save override", key=f"save-{recipe.name}"):
@@ -131,6 +175,10 @@ with st.container(border=True):
                             parsed = yaml.safe_load(edit_yaml) or {}
                             if not isinstance(parsed, dict):
                                 raise TypeError("YAML root must be a mapping")
+                            knobs = dict(parsed.get("knobs") or {})
+                            knobs.update(knob_delta)
+                            if knobs:
+                                parsed["knobs"] = knobs
                             svc.save_recipe_override(recipe.name, parsed)
                             st.success("Saved")
                             st.rerun()

@@ -2284,20 +2284,15 @@ def test_genesis_productivity_container_carries_the_host_name(tmp_path: Path) ->
     assert app["hostname"] == "p3"
 
 
-def test_genesis_productivity_ntfy_url_follows_the_base_domain(tmp_path: Path) -> None:
-    """The ntfy URL points at the cluster's ntfy server."""
+def test_genesis_productivity_does_not_shadow_the_apps_ntfy_url(tmp_path: Path) -> None:
+    """The app resolves its own ntfy URL; the template must not set it.
+
+    The env var was removed from the template (it shadowed the app's
+    internal config), so the container keeps resolving the URL itself.
+    """
     document = _productivity_template(tmp_path, base_domain="cluster.example.com")
     app = document["services"]["app"]
-    assert app["environment"]["GENESIS__NTFY__URL"] == "https://ntfy.cluster.example.com"
-
-
-def test_genesis_productivity_ntfy_url_falls_back_when_the_domain_is_unset(
-    tmp_path: Path,
-) -> None:
-    """No base domain — a visibly wrong URL rather than a wrong host (ADR-056)."""
-    document = _productivity_template(tmp_path, base_domain=None)
-    app = document["services"]["app"]
-    assert app["environment"]["GENESIS__NTFY__URL"] == "https://ntfy.no-base-domain"
+    assert "GENESIS__NTFY__URL" not in app["environment"]
 
 
 def test_genesis_agent_context_declares_its_ports_and_canonical_name(tmp_path: Path) -> None:

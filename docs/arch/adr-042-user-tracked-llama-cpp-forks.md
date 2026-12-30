@@ -323,7 +323,9 @@ names the installable.
   not survive a worker restart. That gap predates this ADR.
 - **A docker image as the service's engine.** A docker record has no host
   binary, so it can be installed and listed but not selected as the
-  llama-server binary the config generator points at.
+  llama-server binary the config generator points at. *(Withdrawn by
+  ADR-060: the engine-module registry makes the deployment a property of
+  the acquisition kind, so a docker record is a container engine.)*
 - **A `rocm` entry in the device contract.**
 - **Reusing an add-time download at install time.** There is no add-time
   download any more. The acquire path always re-downloads on install; caching

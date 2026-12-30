@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from genesis_worker.services.llama_swap.engines import engine_acquisition_kinds
 from genesis_worker.services.llama_swap.installables import (
     candidate_assets,
     ensure_unique_installable_name,
@@ -16,6 +17,7 @@ from genesis_worker.services.llama_swap.installables import (
     load_seed_records,
     parse_repo_url,
 )
+from genesis_worker.services.llama_swap.record_store import RecordStore
 from genesis_worker.services.llama_swap.service import LlamaSwapService
 from genesis_worker.tests._factories import service_ctx
 from genesis_worker.tests.test_install_tarball import _FakeServer, _free_port
@@ -28,14 +30,17 @@ from genesis_worker.utils.installables import (
     DockerImageInstall,
     DockerImageRecord,
     GithubReleaseRecord,
+    InstallableRecord,
+    InstallDirs,
     match_asset,
+    merge_records,
 )
 
 
 @pytest.fixture(autouse=True)
 def _stub_radiance_group_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        "genesis_worker.services.llama_swap.service.resolve_group_gids",
+        "genesis_worker.services.llama_swap.engines.radiance.resolve_group_gids",
         lambda names: (),
     )
 
@@ -44,6 +49,7 @@ def _user_record(**overrides: object) -> dict[str, object]:
     values: dict[str, object] = {
         "kind": "github_release",
         "name": "llama-server-prism",
+        "engine": "llama-server",
         "variant": "prism",
         "backend": "vulkan",
         "repo": "PrismML-Eng/llama.cpp",
@@ -52,6 +58,17 @@ def _user_record(**overrides: object) -> dict[str, object]:
     }
     values.update(overrides)
     return values
+
+
+def _store(
+    tmp_path: Path,
+    seeds: list[InstallableRecord] | None = None,
+) -> RecordStore:
+    return RecordStore(
+        load_seed_records() if seeds is None else seeds,
+        dirs=InstallDirs(tmp_path / "data", tmp_path / "cache", tmp_path / "state"),
+        engine_types=engine_acquisition_kinds(),
+    )
 
 
 def _install_fake_binary(installable: object, version: str = "v1") -> Path:
@@ -63,6 +80,13 @@ def _install_fake_binary(installable: object, version: str = "v1") -> Path:
     binary.chmod(0o755)
     layout.set_current_symlink(version)
     return binary
+
+
+def _pull_image(installable: object, tag: str) -> None:
+    """Record a pulled image: the installable's selected tag."""
+    selection = installable._selection_path  # type: ignore[attr-defined]  # noqa: SLF001
+    selection.parent.mkdir(parents=True, exist_ok=True)
+    selection.write_text(tag)
 
 
 def test_ensure_unique_installable_name_rejects_existing_name() -> None:
@@ -92,6 +116,29 @@ def test_seed_records_define_the_five_builtin_installables() -> None:
     assert records[0].primary is True
 
 
+def test_the_llama_server_seeds_are_the_official_images() -> None:
+    """The llama-server records are container images of the upstream repo."""
+    records = {record.name: record for record in load_seed_records()}
+    for name, default_tag in (
+        ("llama-server-cuda", "server-cuda"),
+        ("llama-server-cpu", "server"),
+        ("llama-server-vulkan", "server-vulkan"),
+    ):
+        record = records[name]
+        assert isinstance(record, DockerImageRecord)
+        assert record.engine == "llama-server"
+        assert record.image == "ghcr.io/ggml-org/llama.cpp"
+        assert record.default_tag == default_tag
+    # The variant keys and the accelerator affinities are unchanged, so
+    # every per-node override keeps working.
+    assert records["llama-server-cuda"].variant == "cuda"
+    assert records["llama-server-cuda"].backend == "cuda"
+    assert records["llama-server-cpu"].variant == "cpu"
+    assert records["llama-server-cpu"].backend == "cpu"
+    assert records["llama-server-vulkan"].variant == "vulkan"
+    assert records["llama-server-vulkan"].backend == "vulkan"
+
+
 def test_seed_records_include_the_radiance_docker_image() -> None:
     record = next(item for item in load_seed_records() if item.name == "radiance")
     assert isinstance(record, DockerImageRecord)
@@ -99,8 +146,8 @@ def test_seed_records_include_the_radiance_docker_image() -> None:
     assert record.image == "stilldeadcode/radiance"
     assert record.default_tag == "latest"
     assert record.primary is False
-    assert record.variant is None
-    assert record.backend is None
+    assert record.variant == "radiance"
+    assert record.backend == "rocm"
 
 
 def test_radiance_record_builds_a_docker_image_installable(tmp_path: Path) -> None:
@@ -117,13 +164,38 @@ def test_seed_record_patterns_match_real_upstream_asset_names() -> None:
         if isinstance(record, GithubReleaseRecord)
     }
     assert match_asset({"name": "llama-swap_249_linux_amd64.tar.gz"}, patterns["llama-swap"])
-    assert match_asset(
-        {"name": "llama.cpp-b10375-cuda-12.8-amd64.tar.gz"}, patterns["llama-server-cuda"]
-    )
-    assert match_asset({"name": "llama-b10375-bin-ubuntu-x64.tar.gz"}, patterns["llama-server-cpu"])
-    assert match_asset(
-        {"name": "llama-b10375-bin-ubuntu-vulkan-x64.tar.gz"}, patterns["llama-server-vulkan"]
-    )
+
+
+def test_the_image_tag_patterns_match_the_upstream_tag_names() -> None:
+    """The cpu record's tag pattern is a list: ``server`` plus the pinned builds."""
+    import fnmatch
+
+    from genesis_worker.services.llama_swap.installables import load_seed_records
+    from genesis_worker.utils.installables import DockerImageRecord
+
+    patterns = {
+        record.name: [
+            pattern.strip().lower()
+            for pattern in (record.tag_pattern or "").split(",")
+            if pattern.strip()
+        ]
+        for record in load_seed_records()
+        if isinstance(record, DockerImageRecord)
+    }
+
+    def offered(name: str, tag: str) -> bool:
+        return any(fnmatch.fnmatchcase(tag.lower(), pattern) for pattern in patterns[name])
+
+    assert offered("llama-server-cuda", "server-cuda")
+    assert offered("llama-server-cuda", "server-cuda-b4740")
+    assert not offered("llama-server-cuda", "server")
+    assert offered("llama-server-cpu", "server")
+    assert offered("llama-server-cpu", "server-b4740")
+    assert not offered("llama-server-cpu", "server-cuda")
+    assert not offered("llama-server-cpu", "server-vulkan-b4740")
+    assert offered("llama-server-vulkan", "server-vulkan")
+    assert offered("llama-server-vulkan", "server-vulkan-b4740")
+    assert not offered("llama-server-vulkan", "server-cuda")
 
 
 def test_installs_returns_one_installable_per_enabled_record(tmp_path: Path) -> None:
@@ -183,6 +255,7 @@ def test_primary_installable_is_the_llama_swap_proxy(tmp_path: Path) -> None:
 
 def test_variant_keys_include_user_record_variant(tmp_path: Path) -> None:
     svc = LlamaSwapService(service_ctx(tmp_path, options={"installables": [_user_record()]}))
+    # The GGUF engine's records only: radiance serves .rad models.
     assert svc.variant_keys() == ["cuda", "cpu", "vulkan", "prism"]
 
 
@@ -200,6 +273,163 @@ def test_set_installable_records_rejection_leaves_records_unchanged(tmp_path: Pa
     assert svc.user_installable_records() == before
 
 
+# --- the record store -------------------------------------------------------
+
+
+def test_store_merges_the_seeds_with_the_user_records_once(tmp_path: Path) -> None:
+    seeds = load_seed_records()
+    store = _store(tmp_path, seeds)
+    user = [
+        GithubReleaseRecord(
+            name="llama-server-prism",
+            variant="prism",
+            repo="owner/repo",
+            asset_pattern="*.tar.gz",
+        )
+    ]
+    store.set_user(user)
+    assert store.records == merge_records(seeds, user)
+    assert [record.name for record in store.records] == [
+        "llama-swap",
+        "llama-server-cuda",
+        "llama-server-cpu",
+        "llama-server-vulkan",
+        "radiance",
+        "llama-server-prism",
+    ]
+
+
+def test_failed_validation_leaves_the_store_state_untouched(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    good = GithubReleaseRecord(
+        name="llama-server-prism",
+        variant="prism",
+        repo="owner/repo",
+        asset_pattern="*.tar.gz",
+    )
+    store.set_user([good])
+    before_records = store.records
+    before_installables = store.installables
+    duplicate = GithubReleaseRecord(
+        name="another-fork",
+        variant="prism",
+        repo="owner/other",
+        asset_pattern="*.tar.gz",
+    )
+    with pytest.raises(ValueError, match="variant keys must be unique"):
+        store.set_user([good, duplicate])
+    assert store.records == before_records
+    assert store.installables == before_installables
+
+
+def test_selection_keys_must_be_unique_across_acquisition_kinds(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    binary = GithubReleaseRecord(
+        name="llama-server-prism",
+        variant="shared",
+        repo="owner/repo",
+        asset_pattern="*.tar.gz",
+    )
+    image = DockerImageRecord(name="prism-image", variant="shared", image="ghcr.io/example/x")
+    with pytest.raises(ValueError, match="variant keys must be unique"):
+        store.set_user([binary, image])
+    with pytest.raises(ValueError, match="variant keys must be unique"):
+        store.set_user([DockerImageRecord(name="cuda-image", variant="cuda", image="ghcr.io/x/y")])
+
+
+def test_unknown_engine_type_is_rejected(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    record = GithubReleaseRecord(
+        name="mystery",
+        engine="mystery-engine",
+        repo="owner/repo",
+        asset_pattern="*.tar.gz",
+    )
+    with pytest.raises(ValueError, match="unknown engine type"):
+        store.set_user([record])
+
+
+def test_an_unknown_backend_is_rejected(tmp_path: Path) -> None:
+    """A backend the affinity table does not know would never be eligible."""
+    store = _store(tmp_path)
+    record = GithubReleaseRecord(
+        name="tpu-engine",
+        engine="llama-server",
+        backend="tpu",
+        repo="owner/repo",
+        asset_pattern="*.tar.gz",
+    )
+    with pytest.raises(ValueError, match="unknown backend"):
+        store.set_user([record])
+
+
+def test_radiance_rejects_a_github_release_record(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    record = GithubReleaseRecord(
+        name="radiance-binary",
+        engine="radiance",
+        repo="owner/repo",
+        asset_pattern="*.tar.gz",
+    )
+    with pytest.raises(ValueError, match="radiance"):
+        store.set_user([record])
+
+
+def test_malformed_records_leave_the_seeds_active(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    store.load_user([{"kind": "unknown", "name": "bad"}])
+    assert store.error is not None
+    assert store.user_records == []
+    assert [record.name for record in store.records] == [
+        record.name for record in load_seed_records()
+    ]
+    assert set(store.installables) == {
+        "llama-swap",
+        "llama-server-cuda",
+        "llama-server-cpu",
+        "llama-server-vulkan",
+        "radiance",
+    }
+
+
+def test_invalid_records_leave_the_seeds_active(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    store.load_user(
+        [
+            GithubReleaseRecord(
+                name="one", variant="same", repo="owner/repo", asset_pattern="*.tar.gz"
+            ),
+            GithubReleaseRecord(
+                name="two", variant="same", repo="owner/repo", asset_pattern="*.tar.gz"
+            ),
+        ]
+    )
+    assert store.error is not None
+    assert store.user_records == []
+    assert len(store.records) == 5
+
+
+def test_service_rejects_an_unknown_engine_type_and_keeps_the_seeds(tmp_path: Path) -> None:
+    svc = LlamaSwapService(
+        service_ctx(tmp_path, options={"installables": [_user_record(engine="mystery-engine")]})
+    )
+    assert svc.installable_records_error is not None
+    assert len(svc.installs()) == 5
+    assert svc.user_installable_records() == []
+
+
+def test_service_accepts_a_known_engine_type(tmp_path: Path) -> None:
+    svc = LlamaSwapService(
+        service_ctx(tmp_path, options={"installables": [_user_record(engine="llama-server")]})
+    )
+    assert svc.installable_records_error is None
+    assert len(svc.installs()) == 6
+    record = next(
+        item for item in svc.user_installable_records() if item.name == "llama-server-prism"
+    )
+    assert record.engine == "llama-server"
+
+
 def test_set_llama_server_variant_accepts_record_variant(tmp_path: Path) -> None:
     svc = LlamaSwapService(service_ctx(tmp_path, options={"installables": [_user_record()]}))
     svc.set_llama_server_variant("prism")
@@ -212,7 +442,7 @@ def test_set_llama_server_variant_rejects_unknown_variant(tmp_path: Path) -> Non
         svc.set_llama_server_variant("metaverse")
 
 
-def test_backend_of_selected_record_drives_build_options(tmp_path: Path) -> None:
+def test_the_selected_record_drives_the_engine_option(tmp_path: Path) -> None:
     svc = LlamaSwapService(
         service_ctx(
             tmp_path,
@@ -224,15 +454,19 @@ def test_backend_of_selected_record_drives_build_options(tmp_path: Path) -> None
     )
     installable = next(item for item in svc.installs() if item.name == "llama-server-prism")
     _install_fake_binary(installable)
-    assert svc._build_options().binary_variant == "vulkan"  # noqa: SLF001
+    options = svc._build_options()  # noqa: SLF001
+    assert options.service_engine_keys == {"gguf": "prism"}
+    selected = next(option for option in options.engine_options if option.key == "prism")
+    assert selected.backend == "vulkan"
+    assert selected.identity is not None
+    assert selected.identity.ref == str(installable.binary_path())
 
 
 def test_disable_installable_uninstalls_and_hides_record(tmp_path: Path) -> None:
     svc = LlamaSwapService(service_ctx(tmp_path, options={"llama_server_variant": None}))
     installable = next(item for item in svc.installs() if item.name == "llama-server-cpu")
-    binary = _install_fake_binary(installable)
+    _pull_image(installable, "server")
     svc.disable_installable("llama-server-cpu")
-    assert not binary.exists()
     assert "llama-server-cpu" not in [item.name for item in svc.installs()]
     assert (
         next(item for item in svc.installable_records() if item.name == "llama-server-cpu").enabled
@@ -240,10 +474,11 @@ def test_disable_installable_uninstalls_and_hides_record(tmp_path: Path) -> None
     )
 
 
-def test_disable_installable_refuses_while_its_binary_is_active(tmp_path: Path) -> None:
+def test_disable_installable_refuses_while_its_image_is_active(tmp_path: Path) -> None:
+    """The active engine's image cannot be pulled out from under the config."""
     svc = LlamaSwapService(service_ctx(tmp_path, options={"llama_server_variant": "cpu"}))
     installable = next(item for item in svc.installs() if item.name == "llama-server-cpu")
-    _install_fake_binary(installable)
+    _pull_image(installable, "server")
     with pytest.raises(RuntimeError, match="active llama-server"):
         svc.disable_installable("llama-server-cpu")
 
