@@ -5,10 +5,10 @@ fallback that parses the rendered llama-server cmd string with regexes.
 ``evaluate_all`` is the single source of truth for both the cmd
 written to ``config.yaml`` and the fields emitted here.
 
-The export also carries thinking-level metadata: reasoning models get a
-``thinkingLevelMap`` built from the entry's recorded ``reasoning_effort``
-vocabulary, or from :data:`DEFAULT_REASONING_VOCABULARY` when no
-vocabulary was recorded (recipe or override).
+The export also carries thinking-level metadata: reasoning models with a
+recorded ``reasoning_effort`` vocabulary get a ``thinkingLevelMap``
+covering all six ladder keys, with ``null`` hiding levels the vocabulary
+lacks (ADR-060). Unrecorded vocabularies get no map.
 """
 
 from __future__ import annotations
@@ -34,14 +34,9 @@ FALLBACK_PROVIDER_NAME = "llama-swap"
 
 INSTRUCT_TOKEN = "instruct"
 
-# Family-agnostic default accepted vocabulary, applied when a reasoning
-# model has no recorded vocabulary (recipe/override). pi labels; the
-# off-word is resolved against the template's accepted off-words in
-# :func:`_thinking_level_map`.
-DEFAULT_REASONING_VOCABULARY = ("off", "low", "high", "xhigh")
-
 # Template values that turn thinking off. pi's ``off``/``minimal`` map
-# onto whichever of these the vocabulary actually contains.
+# onto whichever of these the vocabulary actually contains, or to
+# ``null`` (hidden) when the vocabulary has none.
 _OFF_WORDS = ("none", "off", "minimal")
 
 
@@ -151,28 +146,28 @@ def _build_model(entry_id: str, cfg: EvaluatedConfig, *, prefix: str | None = No
 def _thinking_level_map(entry_id: str, cfg: EvaluatedConfig) -> dict | None:
     """Map pi's fixed ladder onto the model's accepted vocabulary.
 
-    Returns None (stay inert) when thinking is off for this model, or
-    when the vocabulary carries no off-word for the ``off``/``minimal``
-    levels to resolve to.
+    All six ladder keys are always emitted when a vocabulary was
+    recorded; unsupported levels are ``None`` (hidden by pi, ADR-060).
+    Returns None when thinking is off for this model or no vocabulary
+    was recorded — the exporter never guesses one.
     """
     if not _reasoning(entry_id, cfg):
         return None
     vocabulary = cfg.agent.reasoning_vocabulary
     if not vocabulary:
-        vocabulary = DEFAULT_REASONING_VOCABULARY
+        return None
     accepted = {str(v).lower() for v in vocabulary}
     off_value = next((w for w in _OFF_WORDS if w in accepted), None)
-    if off_value is None:
-        return None
-    mapping = {"off": off_value, "minimal": off_value}
-    for level in ("low", "high", "xhigh"):
-        # Never "medium" (interpolated below), never "max" (pi clamps
-        # max->xhigh itself).
-        if level in accepted:
-            mapping[level] = level
-    if "medium" not in mapping and "high" in accepted:
-        mapping["medium"] = "high"
-    return mapping if len(mapping) > 2 else None
+    return {
+        "off": off_value,
+        "minimal": off_value,
+        "low": "low" if "low" in accepted else None,
+        # Never emit raw "medium"; interpolate to "high" when available.
+        "medium": "high" if "high" in accepted else None,
+        "high": "high" if "high" in accepted else None,
+        # Never "max" (pi clamps max->xhigh itself).
+        "xhigh": "xhigh" if "xhigh" in accepted else None,
+    }
 
 
 def _context_window(cfg: EvaluatedConfig) -> int:
@@ -229,7 +224,6 @@ def _slug(name: str) -> str:
 __all__ = [
     "DEFAULT_BASE_URL",
     "DEFAULT_CONTEXT_WINDOW",
-    "DEFAULT_REASONING_VOCABULARY",
     "build_provider_for_catalog",
     "build_provider_from_configs",
     "write_models_json",

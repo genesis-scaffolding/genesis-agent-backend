@@ -291,8 +291,9 @@ def test_thinking_level_map_interpolates_medium_to_high() -> None:
         "off": "none",
         "minimal": "none",
         "low": "low",
-        "high": "high",
         "medium": "high",
+        "high": "high",
+        "xhigh": None,
     }
 
 
@@ -310,17 +311,10 @@ def test_thinking_level_map_never_emits_max() -> None:
     assert "max" not in (_map() or {})
 
 
-def test_thinking_level_map_default_vocabulary_when_unrecorded() -> None:
-    """No recorded vocabulary: the exporter default (off, low, high,
-    xhigh) applies, with ``off`` resolving to the template's off-word."""
-    assert _map() == {
-        "off": "off",
-        "minimal": "off",
-        "low": "low",
-        "high": "high",
-        "xhigh": "xhigh",
-        "medium": "high",
-    }
+def test_thinking_level_map_absent_when_unrecorded() -> None:
+    """No recorded vocabulary: no map at all — the exporter never guesses
+    a vocabulary (ADR-060)."""
+    assert _map() is None
 
 
 def test_thinking_level_map_absent_when_not_reasoning_enable_thinking_false() -> None:
@@ -353,10 +347,29 @@ def test_thinking_level_map_off_word_detection() -> None:
     assert (_map(reasoning_effort=["none", "low", "high"]) or {})["off"] == "none"
 
 
-def test_thinking_level_map_absent_without_off_word() -> None:
-    """A vocabulary with no off-word stays inert: pi never sends a
-    value the template might reject."""
-    assert _map(reasoning_effort=["low", "high", "xhigh"]) is None
+def test_thinking_level_map_hides_off_without_off_word() -> None:
+    """No off-word in the vocabulary: ``off``/``minimal`` are hidden with
+    explicit ``null`` while the levels that exist stay exported (ADR-060)."""
+    assert _map(reasoning_effort=["low", "medium", "high", "xhigh"]) == {
+        "off": None,
+        "minimal": None,
+        "low": "low",
+        "medium": "high",
+        "high": "high",
+        "xhigh": "xhigh",
+    }
+
+
+def test_thinking_level_map_null_for_absent_levels() -> None:
+    """Levels absent from the vocabulary are ``null``, not omitted."""
+    assert _map(reasoning_effort=["none", "low"]) == {
+        "off": "none",
+        "minimal": "none",
+        "low": "low",
+        "medium": None,
+        "high": None,
+        "xhigh": None,
+    }
 
 
 # ---------------------------------------------------------------------------
